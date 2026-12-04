@@ -2,7 +2,7 @@
 
 > 文档 ID：PLAN-0017
 > 版本：0.2（S1 契约评审稿）
-> 状态：**Active，2026-12-04**。Gate-0 与 Gate-1 均 PASS，S2 开始实施。S6 的 Accepted Candidate 仍需独立验收。
+> 状态：**Active，2026-12-04**。Gate-0、Gate-1 和 S2 独立复审通过，进入 S3。S6 的 Accepted Candidate 仍需独立验收。
 > 日期：2026-12-04
 > 责任模块：Contract Management（正式字段与版本所有者）；协同：Document Management、Document Intelligence（`document-processing`）、Policy/IAM、Audit、Business Console Frontend
 > 计划基线：`origin/main` @ `00c0ab53f2d4439a67bc86d998de5f5541262124`。[S0 独立复审](../../reports/2026-12-04-S0-MAINLINE-BASELINE.md)固定到 `7d10b5510f9093d9e24cb08a070da9ebeedd23a0`。初稿保留在 `73c5caa`。
@@ -141,8 +141,8 @@ S1 为契约评审，合同业务测试 **NOT RUN**。实现阶段按 §11 门�
 |---|---|---|---|
 | Gate-0（P0） | 验证当前 `origin/main` 与安全审计 | [PR #25](https://github.com/jesenzhang/business-platform/pull/25) 已合入 `00c0ab53f2d4439a67bc86d998de5f5541262124`。固定 SHA 的 [主干 CI 47255857911](https://github.com/jesenzhang/business-platform/actions/runs/47255857911) 十项全部通过，当前本地严格审计亦通过。 | **PASS** |
 | Gate-1（S1） | 独立评审合同 v1 实施契约及 ADR-0030 | 两位 reviewer 复审 `20e0163148475c38b6cec4d2961766fdfe647113` 均通过，[评审记录](../../reviews/2026-12-04-plan0017-activation-review.md) | **PASS** |
-| 阶段 2 | Contract Domain + Application 用例与端口（不接 HTTP、不启 Worker） | Domain 单测 + Application Fake Port 测试；架构依赖检查 | 进行中 |
-| 阶段 3 | 合同 PostgreSQL / SQLite 适配器、增量迁移与 PLAN-0013 授权；Outbox、幂等存储、版本并发 | 真实 PostgreSQL 契约测试、跨租户、幂等/冲突/重放测试、迁移兼容性 | 未开始 |
+| 阶段 2 | Contract Domain + Application 用例与端口（不接 HTTP、不启 Worker） | 固定 `dc3ff44` 的 14 项合同测试、全仓门禁和[两项独立复审](../../reviews/2026-12-04-plan0017-s2-review.md)通过 | **PASS** |
+| 阶段 3 | 合同 PostgreSQL / SQLite 适配器、增量迁移与 PLAN-0013 授权；Outbox、幂等存储、版本并发 | 真实 PostgreSQL 契约测试、跨租户、幂等/冲突/重放测试、迁移兼容性 | 进行中 |
 | 阶段 4 | 公开 Contract List/Detail、LinkDocumentRevision、ApplyCandidate、Sign；与 DM/DI 公开 API 和事件集成 | API 安全/契约测试、事件 Schema、审计追溯、OpenAPI 差异检测 | 未开始 |
 | 阶段 5（受门禁前端 WP） | 按 Astryx 基线完成合同列表、详情、文档关联、抽取审阅和字段应用 | 既有客户端和 DTO 语义兼容，无页面级全局 CSS，全部前端门禁 + Chromium 证据。合同 Apply、预览及 DI Review 通过真实 API 验证后开始。 | 未开始 |
 | 阶段 6（收口） | 脱敏样本 E2E、全部门禁、文档同步、独立验收评审、计划状态迁移 | 完成定义 §12 全部满足；归档与否由评审决定 | 未开始 |

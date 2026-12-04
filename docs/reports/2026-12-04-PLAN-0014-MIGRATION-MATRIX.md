@@ -39,7 +39,11 @@ A1–A4 是有边界的修复候选，每项从最新主干建独立提交并按
 
 独立分支 `codex/plan-0014-document-replay-tenant` 的首个固定候选 `2aa4d5cbbe7ba2f757319dfe8c042243e73a58e6`，基于任务起始主干 `15a2917`。只修改两个 Document 适配器与各自契约测试。基线中的错绑持久关系使新负例失败，加入租户关联谓词和重建后的租户复核后通过。SQLite 9 项通过，真实 PostgreSQL 18.4 的 `query_contracts` 两项通过。全仓格式、检查、Clippy、测试和 Architecture Fitness 通过。首次全仓测试遇到 Windows MSVC 链接错误，限制并行度为 2 后通过。独立代码复核核对了两个适配器的租户限定、失败时事务无新增副作用的断言和变更范围。
 
-已将修复后的主干 `00c0ab5` 纳入该分支。更新候选 `6f416b3bfb4ca1621aeae9b8a2fbbe1dafbf21ce` 的四文件相对补丁经逐字节核对一致，当前严格审计 PASS。[Draft PR #26](https://github.com/jesenzhang/business-platform/pull/26) 的[固定候选 CI](https://github.com/jesenzhang/business-platform/actions/runs/47256535523) 已启动。A1 尚未集成，R2 独立安装、升级和回滚仍待实栈证据。
+已将修复后的主干 `00c0ab5` 纳入该分支。更新候选 `6f416b3bfb4ca1621aeae9b8a2fbbe1dafbf21ce` 的四文件相对补丁经逐字节核对一致，当前严格审计 PASS。[Draft PR #26](https://github.com/jesenzhang/business-platform/pull/26) 的[固定候选 CI 47256535523](https://github.com/jesenzhang/business-platform/actions/runs/47256535523) 十项全部通过。A1 尚未集成，R2 独立安装、升级和回滚仍待实栈证据。
+
+### A2 执行记录
+
+在真实 PostgreSQL 上，主干可写入含纳秒的事件，数据库回读时截断至微秒，原链哈希校验失败。候选 `ffce5427f4959161ef1acef10018624682b38726` 的三个 PostgreSQL 写入点统一在计算哈希前采用数据库精度。真实 PostgreSQL 原负例转绿，五个审计单测和固定树 `d30dd34b2f78677647df553dc43d63fc681b0c7a` 的独立复审通过。SQLite 的历史签名、重新载入和迁移保持原字节。已提交 [Draft PR #28](https://github.com/jesenzhang/business-platform/pull/28) 和[候选 CI 47335015324](https://github.com/jesenzhang/business-platform/actions/runs/47335015324)。
 
 ## PR #20 CI 与冲突关闭条件
 
