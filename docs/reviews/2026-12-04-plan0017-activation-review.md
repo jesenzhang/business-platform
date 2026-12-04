@@ -18,3 +18,7 @@
 | S1-R6 | 两者 | 不增加 crate 与惯用适配器层冲突。已签版本保护与后续变更的范围不一致。 | 允许有限的 Contract 适配器；追加现有迁移目录，不改变历史校验。统一 Draft → Signed 与 Document Owner 的保留约束。 |
 
 当前主干安全审计发现由 [PR #25](https://github.com/jesenzhang/business-platform/pull/25) 独立处理。主干 CI 核查与 S1 设计评审各有固定证据。合同代码和业务测试仍为 NOT RUN。
+
+## 第二轮
+
+候选 `1d6f82bebbc82e2560b7d0f80ca2f1f68e55f99c`。范围复审 **PASS**。直接从固定 Git blob 核对六份样本的 SHA-256、字段值和证据行，确认权限、确认消息、事件载荷和阶段边界。架构复审 **CHANGES REQUIRED**，收敛到暂定准入时间尾读、签署是否依赖 DI，以及仅持有 `contract.read` 时隐藏无来源权限的出处。修复同步更新契约和 ADR，并将 Apply 重放的两个事件类型写入样本验收。
