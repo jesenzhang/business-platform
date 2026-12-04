@@ -33,6 +33,12 @@
 
 [失败 run 44310190041](https://github.com/jesenzhang/business-platform/actions/runs/44310190041) 的容器和审计作业是历史基线。Gate-0 对本次固定 SHA 为 **PASS**。这十项属于已有主干能力，PLAN-0017 业务候选须另取 CI 证据。
 
+### 当前安全审计复核
+
+同日重跑严格审计，主干锁文件中的 `url 2.5.8` 命中新发布的 [RUSTSEC-2026-0592](https://rustsec.org/advisories/RUSTSEC-2026-0592.html)，`pin-project-lite 0.2.18` 已撤回。历史十项结果仍有效，Gate-0 的实际准入因当前发现重新标为 **BLOCKED**。
+
+从主干创建最小安全修复候选 `e9e5081e9f27d847a38ac7cf19152e88455c2e36`。仅更新锁文件中的 `url 2.5.9`、其依赖 `form_urlencoded 1.2.3` 和 `pin-project-lite 0.2.19`，不调整任何 ignore。当前严格审计在该候选本地退出 0，[候选 CI 47254039983](https://github.com/jesenzhang/business-platform/actions/runs/47254039983) 已触发。关闭条件是独立评审通过、修复进入主干并在新主干固定 SHA 核实全部 CI 作业成功。
+
 ## 分支与 PR 处置
 
 | 对象 | 实际差异和建议 |
