@@ -1,6 +1,6 @@
 # PLAN-0017 Gate-1 合同 v1 实施契约
 
-> 状态：候选，等待固定 SHA 的独立评审。
+> 状态：已冻结，固定契约 SHA `20e0163148475c38b6cec4d2961766fdfe647113` 的[两项独立评审通过](../../reviews/2026-12-04-plan0017-activation-review.md)。实施状态以 PLAN-0017 门禁为准。
 > 代码与 CI 基线：`15a2917dddf46fbd309603ef57b1309b0e86923d`，主干 CI 44706479222。
 > 所有者：Contract Management。协作：Document Management、Document Intelligence、Policy、Identity、Organization、Audit 和 Business Console。
 

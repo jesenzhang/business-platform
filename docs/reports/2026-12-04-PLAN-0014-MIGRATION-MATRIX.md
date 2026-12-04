@@ -35,6 +35,10 @@ PR #20 合并基点 `19672b0a76d4c5fa41958106a4558a55450ec41b`，相对合并基
 
 A1–A4 是有边界的修复候选，每项从最新主干建独立提交并按固定 SHA 验证与评审。历史证据随 Git 引用保留，当前分支报告引用原候选和原范围。涉及公开契约、所有权或迁移边界的改动先进入相应 ADR 评审。
 
+### A1 执行记录
+
+本地独立分支 `codex/plan-0014-document-replay-tenant` 的固定候选 `2aa4d5cbbe7ba2f757319dfe8c042243e73a58e6`，基于任务起始主干 `15a2917`。只修改两个 Document 适配器与各自契约测试。基线中的错绑持久关系使新负例失败，加入租户关联谓词和重建后的租户复核后通过。SQLite 9 项通过。真实 PostgreSQL 18.4 的 `query_contracts` 两项通过。全仓格式、检查、Clippy 和 Architecture Fitness 通过。独立代码复核核对了两个适配器的租户限定、失败时事务无新增副作用的断言和变更范围，未发现阻塞。首次全仓测试在无关的可执行文件链接上遭遇 Windows MSVC 错误，单独复测结果另记。分支整体集成、R2 独立装卸和升级回滚仍无验收。
+
 ## PR #20 CI 与冲突关闭条件
 
 [CI 44480044968](https://github.com/jesenzhang/business-platform/actions/runs/44480044968) 在 PR head `86316de` 上为 8/10。失败日志已通过 GitHub Actions job API 查验。

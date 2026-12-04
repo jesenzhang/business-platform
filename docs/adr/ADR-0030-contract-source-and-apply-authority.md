@@ -1,6 +1,6 @@
 # ADR-0030 合同来源控制与候选应用权限
 
-> 状态：Proposed，随 PLAN-0017 S1 固定 SHA 联合评审。
+> 状态：Accepted，PLAN-0017 Gate-1 架构及范围复审于 `20e0163148475c38b6cec4d2961766fdfe647113` 通过。[评审记录](../reviews/2026-12-04-plan0017-activation-review.md)
 > 日期：2026-12-04
 > 权威输入：ADR-0010/0011/0012/0013/0019/0022/0024，Security Architecture、Data Ownership and Consistency、API and Event Contract Standard
 

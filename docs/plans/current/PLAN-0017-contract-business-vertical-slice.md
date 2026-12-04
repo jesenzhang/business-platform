@@ -2,10 +2,10 @@
 
 > 文档 ID：PLAN-0017
 > 版本：0.2（S1 契约评审稿）
-> 状态：**Proposed / NOT ACTIVE**。历史主干 CI 10/10 PASS；2026-12-04 的当前审计失败使 Gate-0 重新受阻。Gate-1 待独立复审。
+> 状态：**Proposed / NOT ACTIVE**。Gate-1 PASS。严格审计修复 PR #25 已集成，Gate-0 待 `00c0ab5` 的主干 CI 完成。
 > 日期：2026-12-04
 > 责任模块：Contract Management（正式字段与版本所有者）；协同：Document Management、Document Intelligence（`document-processing`）、Policy/IAM、Audit、Business Console Frontend
-> 计划基线：`origin/main` @ `15a2917dddf46fbd309603ef57b1309b0e86923d`。[S0 独立复审](../../reports/2026-12-04-S0-MAINLINE-BASELINE.md)固定到 `7d10b5510f9093d9e24cb08a070da9ebeedd23a0`。初稿保留在 `73c5caa`。
+> 计划基线：`origin/main` @ `00c0ab53f2d4439a67bc86d998de5f5541262124`。[S0 独立复审](../../reports/2026-12-04-S0-MAINLINE-BASELINE.md)固定到 `7d10b5510f9093d9e24cb08a070da9ebeedd23a0`。初稿保留在 `73c5caa`。
 > 实施契约：[合同 v1（Gate-1 评审对象）](contract-v1-spec.md)。
 > 权威输入（冲突时按 AGENTS.md §1）：`ENTERPRISE_BUSINESS_DOMAIN_ARCHITECTURE.md`（§5 合同领域基线）、`BOUNDED_CONTEXT_MAP.md`（§8/§12/§13）、`DATA_OWNERSHIP_AND_CONSISTENCY.md`、`SERVER_BACKEND_ARCHITECTURE.md`、`CODE_ARCHITECTURE.md`、`SECURITY_ARCHITECTURE.md`、`FRONTEND_DESIGN_SYSTEM_STANDARD.md`、`API_AND_EVENT_CONTRACT_STANDARD.md`、`ARCHITECTURE_FITNESS_FUNCTIONS.md`、`DOCUMENT_MANAGEMENT.md`、ADR-0010/0011/0012/0013/0019/0022/0024/0027
 > 关联计划：PLAN-0014（Active / Review-first，**非本计划准入条件**）、PLAN-0006（Proposed / BLOCKED，等待本切片）、PLAN-0008（已归档，文档修订与证据基础）、[PR #19 前端候选重评估](../../reviews/2026-11-19-pr19-contract-frontend-recheck.md)
@@ -16,7 +16,7 @@
 任务顺序为 S0 核查治理，S1 契约冻结与激活，S2–S6 按阶段提交和独立验收固定 SHA。既有计划初审为 PASS WITH COMMENTS，S1 评审范围为可执行的完整契约。
 
 - 合同切片**无需等待 PLAN-0014 的 R2 准入**即可并行编制与评审；PLAN-0014 的 review/test 工作不替代本合同链路验证。
-- **主干 CI 全绿是进入本计划实现阶段的硬前置门禁**（见 §11 Gate-0）。最新主干的历史 CI 通过，当前审计发现须先关闭。实施须同时通过 Gate-0 和 Gate-1。
+- **主干 CI 全绿是进入本计划实现阶段的硬前置门禁**（见 §11 Gate-0）。审计补丁已集成，等待固定主干 SHA 的全流程证据。实施须同时通过 Gate-0 和 Gate-1。
 - PLAN-0006 保持 BLOCKED，PLAN-0009 保留既有只读 rehearsal。候选按固定 SHA 获取 CI，不自动合并高风险实现。
 - 本计划不改变任何长期边界；新增跨上下文访问与 Apply 规则由 [ADR-0030](../../adr/ADR-0030-contract-source-and-apply-authority.md) 共同评审。
 
@@ -139,8 +139,8 @@ S1 为契约评审，合同业务测试 **NOT RUN**。实现阶段按 §11 门�
 
 | 阶段 | 步骤 | 门禁 / 证据 | 状态 |
 |---|---|---|---|
-| Gate-0（P0） | 验证当前 `origin/main` 与安全审计 | [主干 CI 44706479222](https://github.com/jesenzhang/business-platform/actions/runs/44706479222) 绑定基线 `15a2917`，历史十项 PASS。2026-12-04 同锁文件的严格审计发现 RUSTSEC-2026-0592 和 yanked 依赖，最小锁文件修复进入[候选 CI](https://github.com/jesenzhang/business-platform/actions/runs/47254039983) | **BLOCKED，待修复进入主干后复核完整 CI** |
-| Gate-1（S1） | 独立评审合同 v1 实施契约与 ADR-0030，按固定 SHA 记录 | 冻结正式字段、权限、版本、证据、API/Event、SLO 与现有 Owner 契约依赖 | 待评审 |
+| Gate-0（P0） | 验证当前 `origin/main` 与安全审计 | [PR #25](https://github.com/jesenzhang/business-platform/pull/25) 修复当前审计失败，候选 CI 10/10 PASS 并已合入 `00c0ab5`。核查该 SHA 的 [主干 CI 47255857911](https://github.com/jesenzhang/business-platform/actions/runs/47255857911) | 待主干 CI |
+| Gate-1（S1） | 独立评审合同 v1 实施契约及 ADR-0030 | 两位 reviewer 复审 `20e0163148475c38b6cec4d2961766fdfe647113` 均通过，[评审记录](../../reviews/2026-12-04-plan0017-activation-review.md) | **PASS** |
 | 阶段 2 | Contract Domain + Application 用例与端口骨架（不接 HTTP、不启 Worker） | Domain 单测 + Application Fake Port 测试；架构依赖检查 | 未开始 |
 | 阶段 3 | 合同 PostgreSQL / SQLite 适配器、增量迁移与 PLAN-0013 授权；Outbox、幂等存储、版本并发 | 真实 PostgreSQL 契约测试、跨租户、幂等/冲突/重放测试、迁移兼容性 | 未开始 |
 | 阶段 4 | 公开 Contract List/Detail、LinkDocumentRevision、ApplyCandidate、Sign；与 DM/DI 公开 API 和事件集成 | API 安全/契约测试、事件 Schema、审计追溯、OpenAPI 差异检测 | 未开始 |
