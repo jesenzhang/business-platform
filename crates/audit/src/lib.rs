@@ -320,6 +320,22 @@ impl AuditEvent {
         Ok(self)
     }
 
+    /// Seal a new row at the precision stored by a microsecond audit adapter.
+    ///
+    /// Both instants are normalized before hashing. Stored rows are rehydrated
+    /// verbatim, so this never changes the interpretation of existing digests.
+    pub fn with_microsecond_chain_metadata(
+        mut self,
+        stream_sequence: i64,
+        recorded_at: DateTime<Utc>,
+        chain_version: i16,
+        previous_hash: Option<String>,
+    ) -> Result<Self, AuditError> {
+        self.occurred_at = microsecond_timestamp(self.occurred_at)?;
+        let recorded_at = microsecond_timestamp(recorded_at)?;
+        self.with_chain_metadata(stream_sequence, recorded_at, chain_version, previous_hash)
+    }
+
     #[must_use]
     pub fn id(&self) -> Uuid {
         self.id
@@ -542,6 +558,13 @@ pub fn hash_record(event: &AuditEvent) -> Result<String, AuditError> {
     Ok(hex_encode(&digest))
 }
 
+fn microsecond_timestamp(value: DateTime<Utc>) -> Result<DateTime<Utc>, AuditValidationError> {
+    // Rebuilding from epoch microseconds handles pre-epoch values without
+    // overflowing i64 nanoseconds for dates outside 1677–2262.
+    DateTime::from_timestamp_micros(value.timestamp_micros())
+        .ok_or(AuditValidationError::InvalidChainMetadata)
+}
+
 #[must_use]
 pub fn audit_chain_genesis(tenant_id: Uuid) -> String {
     format!("GENESIS:audit:v1:{tenant_id}")
@@ -675,6 +698,71 @@ mod tests {
             serde_json::json!({"lease_token": "hidden"})
         )
         .is_err());
+    }
+
+    #[test]
+    fn microsecond_sealing_preserves_existing_nanosecond_history(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let previous_digest = "12b8823dbe1ea4ebaaf7896c676a52b790dbc004668166b203988e42f7cdf815";
+        let occurred_at =
+            DateTime::parse_from_rfc3339("2026-09-26T12:00:00.123456789Z")?.with_timezone(&Utc);
+        let recorded_at =
+            DateTime::parse_from_rfc3339("2500-01-01T00:00:00.987654321Z")?.with_timezone(&Utc);
+        let tenant_id = Uuid::parse_str("49ed89fe-7a4a-4c82-9b6a-3f1c2d5e6a02")?;
+        let historical = AuditEvent::rehydrate(
+            Uuid::parse_str("49ed89fe-7a4a-4c82-9b6a-3f1c2d5e6a01")?,
+            tenant_id,
+            AuditActor {
+                actor_type: AuditActorType::System,
+                actor_id: Uuid::parse_str("49ed89fe-7a4a-4c82-9b6a-3f1c2d5e6a03")?,
+            },
+            AuditAction::new("document.created")?,
+            AuditResource::new("document", "doc-historical")?,
+            Uuid::parse_str("49ed89fe-7a4a-4c82-9b6a-3f1c2d5e6a04")?,
+            None,
+            None,
+            Some("trace-historical".to_string()),
+            None,
+            AuditResult::Succeeded,
+            None,
+            None,
+            None,
+            vec!["title".to_string()],
+            serde_json::json!({"source": "round-2c"}),
+            "audit.v1".to_string(),
+            occurred_at,
+            occurred_at,
+            1,
+            1,
+            Some(audit_chain_genesis(tenant_id)),
+            Some(previous_digest.to_string()),
+        )?;
+        assert_eq!(historical.occurred_at(), occurred_at);
+        assert_eq!(historical.recorded_at(), occurred_at);
+        assert_eq!(hash_record(&historical)?, previous_digest);
+
+        let sqlite = historical.clone().with_chain_metadata(
+            2,
+            recorded_at,
+            1,
+            Some(previous_digest.to_string()),
+        )?;
+        assert_eq!(sqlite.occurred_at(), occurred_at);
+        assert_eq!(sqlite.recorded_at(), recorded_at);
+        let postgres = historical.with_microsecond_chain_metadata(
+            2,
+            recorded_at,
+            1,
+            Some(previous_digest.to_string()),
+        )?;
+        assert_eq!(postgres.occurred_at().timestamp_subsec_nanos(), 123_456_000);
+        assert_eq!(postgres.recorded_at().timestamp_subsec_nanos(), 987_654_000);
+        assert_eq!(postgres.recorded_at().timestamp(), recorded_at.timestamp());
+        assert_eq!(
+            hash_record(&postgres)?,
+            postgres.record_hash().ok_or("missing new hash")?
+        );
+        Ok(())
     }
 
     #[test]
