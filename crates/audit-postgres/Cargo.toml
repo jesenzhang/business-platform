@@ -19,5 +19,9 @@ serde_json = { workspace = true }
 sqlx = { workspace = true }
 uuid = { workspace = true }
 
+[dev-dependencies]
+runtime-migration = { workspace = true }
+tokio = { workspace = true }
+
 [lints]
 workspace = true
