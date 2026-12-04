@@ -42,7 +42,7 @@
 - 不实现 Approval / Finance / Legal / Business Assurance / Party 主数据的完整业务闭环；PartyId 只作为引用。
 - 不扩展抽取流水线：`ValidateSource → DetectType → ExtractText → ExtractFields → ValidateCandidate → AwaitReview` 固定管线不变；不引入通用 DAG、调度器、Workflow Designer、OCR 平台、Model Gateway。
 - 不在首轮处理 PDF / Office / 图片：现有 `crates/document-processing/src/domain/pipeline.rs` 仅接受 `text/plain`、`text/markdown`、`application/json`，并强制严格 UTF-8。
-- 不新增 Bounded Context、crate、数据库、进程、部署单元、消息 Topic 或第三方组件。
+- 不新增 Bounded Context、数据库、进程、部署单元、消息 Topic 或第三方组件。S3 可以按现有依赖方向增加仅服务 Contract 的 PostgreSQL/SQLite 适配器 crate。
 - 可追加新端点的强类型客户端，保持 `apps/business-console/src/api.ts` / `src/contracts.ts` 中已发布接口语义，禁止引入页面级全局 CSS，不改变 Astryx/Tailwind 层级与主题单一状态来源（见 AGENTS.md §17、ADR-0027）。
 - 不把 Candidate Review accepted、ProcessingJob Completed 或 UI 提交成功表述为合同正式写入成功。
 - 不使用真实客户合同、密钥、生产 URL 或未脱敏样本；不声称本计划已验收或已激活。
@@ -102,12 +102,12 @@
 | 租户隔离 | 负向用例矩阵覆盖跨租户 list/detail/processing-job/candidate/review/apply/preview；**越权成功次数 = 0**，全部返回 403/404；Repository、ObjectKey、Cache、Event、日志均带 tenant 约束 |
 | 幂等 | 同一 `Idempotency-Key` 重放 N 次：正式 ContractVersion 新增数 = 1，响应一致；相同键不同摘要 100% 返回 409；事件重复投递不产生第二个版本 |
 | 版本冲突 | 两个 concurrent Apply 使用同一 `expected_version`：恰好 1 成功、1 冲突；无 lost update；`CANDIDATE_STALE` / `CONTENT_REVISION_MISMATCH` 可复现 |
-| 已签版本保护 | 对所有写命令尝试修改已签版本：成功次数 = 0；每次尝试均有审计事实；原版本 checksum/引用不变，新变更生成新版本 |
+| 已签版本保护 | 对所有写命令尝试修改已签版本：成功次数 = 0；每次尝试均有审计事实；原版本 checksum/引用不变，签署后的变更不在 v1 公开协议内 |
 | 审计追溯 | 每个成功 Apply 可沿 `ContractVersion → Candidate(id/version) → Evidence(content_revision + line) → Reviewer principal → decision → event_id → trace_id` 完整追溯；E2E 样本追溯完整率 = 100%，任一缺失即失败 |
-| 首轮样本与格式 | 脱敏样本：纯文本 / Markdown / JSON 各 ≥ 2 份（含至少 1 份字段缺失或冲突样本），负例含不支持类型、非法 UTF-8、超长内容、`content_revision` 不匹配、证据缺失；PDF/Office/图片标 `NOT RUN` 而非 PASS |
+| 首轮样本与格式 | [固定验收集](contract-v1-fixtures/README.md)的纯文本、Markdown、JSON 各一正一负，含 SHA-256、预期字段和出处。另覆盖不支持类型、非法 UTF-8、超长内容、修订不匹配及缺证。PDF/Office/图片仍为 NOT RUN。 |
 | 性能/容量 | 测试环境 1,000 contracts/tenant：List p95 ≤ 300 ms、Detail p95 ≤ 200 ms、Apply 排除处理时间 p95 ≤ 500 ms；超出阈值记录实测值并由 Owner 决定调整，不宣称通过 |
 | 可用性/故障隔离 | DI Worker 停摆时 Contract list/detail/已存版本查询仍可用；ProcessingJob 状态查询不依赖业务写入；故障注入下过期确认令牌仍被拒绝、目标版本变化后确认失效、权限与版本校验不被绕过 |
-| 恢复与 RPO/RTO | 崩溃/重复/重放后 Outbox 事件不丢不重；lease 过期由新 Worker fence 接管；RPO 为已提交合同零丢失。重启后读取 RTO 60 秒，Worker 恢复后 Outbox 观测 RTO 120 秒 |
+| 恢复与 RPO/RTO | 已提交逻辑事件不丢且 event_id 唯一，传输可重投，消费效果幂等。lease 过期由新 Worker fence 接管。RPO 为已提交合同零丢失。重启后读取 RTO 60 秒，Worker 恢复后 Outbox 观测 RTO 120 秒 |
 | API/Event 兼容 | 现有端点无破坏性差异；OpenAPI/JSON Schema 差异检测进入 CI；未知事件字段可忽略；历史消息重放测试通过 |
 | 前端（受门禁 WP） | 仅表现层变更；`npm run lint/typecheck/test/build/test:e2e`、`npx astryx doctor`、`tests/styles.test.ts` 通过；附真实 Chromium 截图与交互证据；既有 API/DTO 语义保持兼容 |
 
@@ -142,9 +142,9 @@ S1 为契约评审，合同业务测试 **NOT RUN**。实现阶段按 §11 门�
 | Gate-0（P0） | 验证当前 `origin/main` 与安全审计 | [主干 CI 44706479222](https://github.com/jesenzhang/business-platform/actions/runs/44706479222) 绑定基线 `15a2917`，历史十项 PASS。2026-12-04 同锁文件的严格审计发现 RUSTSEC-2026-0592 和 yanked 依赖，最小锁文件修复进入[候选 CI](https://github.com/jesenzhang/business-platform/actions/runs/47254039983) | **BLOCKED，待修复进入主干后复核完整 CI** |
 | Gate-1（S1） | 独立评审合同 v1 实施契约与 ADR-0030，按固定 SHA 记录 | 冻结正式字段、权限、版本、证据、API/Event、SLO 与现有 Owner 契约依赖 | 待评审 |
 | 阶段 2 | Contract Domain + Application 用例与端口骨架（不接 HTTP、不启 Worker） | Domain 单测 + Application Fake Port 测试；架构依赖检查 | 未开始 |
-| 阶段 3 | 持久化适配器、增量迁移与 PLAN-0013 授权；Outbox、幂等存储、版本并发 | 真实 PG + MinIO 契约测试、幂等/冲突/重放测试、迁移兼容性 | 未开始 |
+| 阶段 3 | 合同 PostgreSQL / SQLite 适配器、增量迁移与 PLAN-0013 授权；Outbox、幂等存储、版本并发 | 真实 PostgreSQL 契约测试、跨租户、幂等/冲突/重放测试、迁移兼容性 | 未开始 |
 | 阶段 4 | 公开 Contract List/Detail、LinkDocumentRevision、ApplyCandidate、Sign；与 DM/DI 公开 API 和事件集成 | API 安全/契约测试、事件 Schema、审计追溯、OpenAPI 差异检测 | 未开始 |
-| 阶段 5（受门禁前端 WP） | 按 Astryx 基线重做 PR #19 的受控前端工作包：仅展示层，等待 Owner API 发布 | `src/api.ts`/`src/contracts.ts` 零语义变更、无页面级全局 CSS、全部前端门禁 + Chromium 证据；Contract Apply/授权内容预览与 DI Review API 未验证则保持 `BLOCKED` | 未开始 |
+| 阶段 5（受门禁前端 WP） | 按 Astryx 基线完成合同列表、详情、文档关联、抽取审阅和字段应用 | 既有客户端和 DTO 语义兼容，无页面级全局 CSS，全部前端门禁 + Chromium 证据。合同 Apply、预览及 DI Review 通过真实 API 验证后开始。 | 未开始 |
 | 阶段 6（收口） | 脱敏样本 E2E、全部门禁、文档同步、独立验收评审、计划状态迁移 | 完成定义 §12 全部满足；归档与否由评审决定 | 未开始 |
 
 **依赖规则**：PLAN-0014 R2 准入不是本计划前置条件；PLAN-0006 必须继续 BLOCKED；Gate-0 与独立通过的 Gate-1 是阶段 2–6 的硬门禁；阶段 5 依赖阶段 4 的 Owner 契约发布。
@@ -166,7 +166,7 @@ S1 为契约评审，合同业务测试 **NOT RUN**。实现阶段按 §11 门�
 - [ ] 五项验收（租户隔离、幂等、版本冲突、已签版本保护、审计追溯）有可复现测试与证据。
 - [ ] API/Event、OpenAPI、Schema、错误码、权限键、迁移清单与本文同步；需要 ADR 的变更已接受。
 - [ ] 前端受门禁工作包完成且 Astryx 门禁与 Chromium 证据齐备；若阶段 5 为 `BLOCKED`，则不得宣称含 UI 的合同端到端闭环完成，并在 DoD 中记录 `BLOCKED` 项与 Owner 承诺。
-- [ ] 独立评审者接受，计划状态才可从 Proposed 迁移；**本文件当前不表示已验收、已激活或可合并实现**。
+- [ ] Gate-0 与 Gate-1 均通过后从 Proposed 转为 Active。S6 固定候选须另获独立验收才可标记 Accepted Candidate。
 
 ## 13. 风险与后续证据
 

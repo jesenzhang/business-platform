@@ -16,36 +16,48 @@
 v1 的正式字段限于上表。相对方名称仍可出现在经授权的源文件中，Party 主数据及 `ContractParty` 引用待 Party Owner 契约。避免把抽取字符串当成 Party。文档、证据、提取及审阅 ID 是引用和出处，合同详情按权限返回。
 
 - `CreateContract` 创建 Draft 与第一份内容快照，聚合版本与内容版本均为 1。组织必须为租户内可授权的活跃组织。
-- `UpdateContractDraftFields` 与正式 Apply 追加内容版本，先做整份快照校验。显式手工更新使用完整正式字段 DTO。Apply 只替换选中有证据的字段，空选择、重复键、无实际变化均拒绝。
+- `UpdateContractDraftFields` 与正式 Apply 追加内容版本，先做整份快照校验。显式手工更新使用完整正式字段 DTO 并封存当前关联来源。手工更新只要正式字段或封存来源有变化即可追加。Apply 只替换选中有证据的字段，空选择、重复键、无实际变化均拒绝。
 - `LinkDocumentRevision` 写合同当前 primary source 指针并递增聚合版本，Document Revision 由其 Owner 提供。链接快照随下一内容版本封存，现有历史版本的字段和出处保持原值。
-- `RecordContractVersionSigned` 以 `expected_version` 与 `version_no` 绑定 Draft 的当前快照，要求存在已验证的当前来源，且该快照的文档引用与当前链接一致。签署仅记录经授权人员见证的既成签署事实，服务端保存 `signed_at` / `signed_by`，聚合版本递增，内容版本号保持。它不代签，也不声称验签或法务批准。
+- `RecordContractVersionSigned` 经 Prepare、Preview、Confirm 和 Execute 以 `expected_version` 与 `version_no` 绑定 Draft 的当前快照，要求存在已验证的当前来源，且快照的文档引用、当前链接和 DM 活跃修订一致。记录经授权人员见证的既成签署事实，服务端保存 `signed_at` / `signed_by`，聚合版本递增，内容版本号保持。代签、电子验签和法务批准均在范围外。
 - v1 状态机为 Draft → Signed。Signed 禁止字段更新、重新关联及 Apply，原版本及来源不可覆盖或删除。补充协议与归档操作需下一切片新增业务意图及新版本。
 - 空/非法 ID、版本溢出、无来源签署和非法状态操作均 fail-closed。读已签历史不依赖 DI Worker 在线。
 
 ## 来源、审阅与协调
 
-Document Management 的 `DocumentRevisionRef` 包含 `document_id`、`revision_id`、`content_revision` 和 Owner 计算的 SHA-256。内部查询须包含租户，并验证该引用为可读活跃修订。Contract 只持有该引用和最小合同字段快照。应用时要求目标合同当前链接和 Document 当前活跃修订均与引用相等。
+Document Management 的 `DocumentRevisionRef` 包含 `document_id`、`revision_id`、`content_revision` 和 Owner 计算的 SHA-256。内部查询以 `(tenant_id, contract_id, document_id, revision_id)` 限定，仅接受不可变的 DM 保护引用 `(tenant_id, kind=contract, resource_id=contract_id)` 与目标完全一致的资源。同租户内另一合同的文档也返回 404。Link、Apply、Sign 均要求引用为 Owner 确认的 Active / Present 最新修订。Contract 只持有该引用和最小合同字段快照。Apply 和 Sign 还要求目标合同当前链接与引用相等。
 
-DI 的 `ReviewedCandidateRef` 绑定 `job_id`、`candidate_id`、`candidate_version`、`review_id`、审阅人和 Owner 确认的决定，并绑定同一不可变 Document Revision。证据引用为候选及其版本、字段键、该修订 ID、1-based inclusive 行范围。Apply 只接收字段键，服务器从 Owner 证据生成对应引用，验证规范化字段值与来源片段的对应关系。客户端不提交证据正文、来源行坐标或正式字段值。采用 `Accepted` 且版本匹配的审阅记录。 `Rejected` 和不能重新验证来源的通用 `Edited` 进入人工修正或重新处理路径。人工修正通过 Draft 用例审计，来源为手工录入。
+Document Owner 以受管标记作为保留依据，写入它后即以业务引用拒绝 Trash / Purge，包括已签快照和历史版本。受管标记 v1 只增不删，未关联上传的待清理对象须经过后续明确的保留策略。Archive 仅改变生命周期，版本和字节仍保留。普通文档生命周期通过既有途径执行。受管文档若有新修订，旧字节与引用保留，Link / Apply / Sign 只能使用新活跃修订，已签版本的明确历史引用仍允许在 Present 状态经授权读取。
+
+DI 的 `ReviewedCandidateRef` 绑定 `job_id`、`candidate_id`、`candidate_version`、`review_id`、审阅人和 Owner 确认的决定，并绑定同一不可变 Document Revision。证据引用为候选及其版本、字段键、该修订 ID、1-based inclusive 行范围。Apply 只接收字段键，服务器从 Owner 证据生成对应引用，验证规范化字段值与来源片段的对应关系。客户端不得提交证据正文、来源行坐标或正式字段值。采用 `Accepted` 且版本匹配的审阅记录。`Rejected` 和无法重新验证来源的通用 `Edited` 进入人工修正或重新处理路径。人工修正通过 Draft 用例审计，来源标记为手工录入。
+
+DI 在受管修订内给新建 Job 分配持久、单调的运行序号。Prepare 和 Execute 只接受该修订下最新序号 Job 的成功且已接受的候选。创建新 Job 后，旧 Job 的候选立即失效。新 Job 正在运行、失败或取消时也拒绝回落到旧候选。Job 重试保留序号。版本、审阅或最新 Job 不匹配返回 `CANDIDATE_STALE`，无证据的选中字段返回 `EVIDENCE_MISSING`。
 
 现有真实 `ModelBackedExtractor` 的通用 prompt 只承诺自由形状 `fields`，解析后传入空 `Vec` 证据。确定性 extractor 只有标题/行计数等通用字段。DI 已提供证据行界校验、修订 ID、审阅与 durable UoW。S4 使用专用于受保护合同文档的版本化 profile `contract.fields.v1`，只请求上表字段的值和证据位置，确定性 fixture 使用同一规范化与证据校验。服务端从持久化文本复核位置及值，未证实字段不可选。保留 `document.generic.v1` 信封、通用抽取行为和固定六步管线。profile 与明确修订同 Job durable 元数据冻结，经 inline 与 separate AI 读取同一值和同一文本。已有 Job 缺 profile 时使用原行为。单行或连续行必须对值作确定性校验，JSON 用保留行号的字段定位，重复键、歧义金额/日期、越界或错源均不可用。正文、提示词、Provider 原始响应与存储位置不得进入日志或业务 DTO。
 
-**动作边界**由同步应用用例和 Contract 本地 UoW 组成。人工通过现有 DI 创建和审阅 Job。Contract 的 Prepare 先从 DM、DI 和 Policy 取有效引用，存期望聚合版本、主体、选中字段的规范化补丁摘要、来源摘要和五分钟过期的单用途确认引用。Preview 返回该版本的字段差异，后端授权后才能读取。Confirm 是显式用户动作，在同一个 Execute 请求中确认绑定的准备结果。用例在执行阶段重新进行 Owner 查询及授权。获得新的授权决定前已经失效的权限必须拒绝。为避免读到相互不一致的快照，以授权决定前后读取的 Owner 版本及活动状态一致作为准入点，出现变更则拒绝并要求重新 Prepare。并发的权限/修订变更与 Apply 如果发生在该准入点之后，作为后续动作处理。测试在每个准入读前后注入变更，固定此时序。Contract CAS、凭据消费、幂等结果、Candidate 已应用唯一记录、版本、审计及 Outbox 同事务提交。并发中的失败方不写版本。依赖不可用时返回 503。完成通知使用现有 Outbox，首轮没有异步跨上下文写入、Inbox 消费或新流程引擎。确认事务前崩溃可以重试，事务后使用同幂等键读取同权限下原结果。
+**动作边界**由同步应用用例和 Contract 本地 UoW 组成。人工通过现有 DI 创建和审阅 Job。Apply / Sign 在 Prepare 持久化相同的准备记录形状，包含 tenant、principal、contract、目标内容版本、期望聚合版本、动作、风险 `high`、预计影响、来源摘要、操作摘要、五分钟过期时间、一次性随机 nonce、原始 request_id 与 trace_id。nonce 作为内部受限字段保存，只有通过权限重检且与准备主体匹配的 Preview 才返回。服务端按固定类型字段序列生成 SHA-256 摘要，字段选择排序、金额及日期规范化，绑定全部上述字段。Preview 返回准备结果的差异或签署影响、确认摘要与 nonce，并设置 `Cache-Control: no-store`。显式 Confirm 与 Execute 是同一次写请求。端口在最新 Owner 状态上重新计算影响与摘要。目标、主体、版本或来源改变时准备记录不可沿用。
+
+**最后准入与时间**。Identity、Organization、Policy、DM 和 DI 公开所需的只读业务视图及单调版本。以每个 Owner 本地事务内关联变更的版本作为栅栏，覆盖主体启用/成员资格、绑定与角色权限、组织范围、DM 受管标记/修订/可用性、DI 最新 Job/候选与审阅；范围含集合成员变化，版本不可复用。执行先读取所有适用 Owner 的版本，再读取这些版本的视图并计算授权与来源，取 `admitted_at` 后重新读取全部版本。所有首尾版本必须一致，证明在共同准入点存在同一可授权快照。Policy 结果绑定 tenant、principal、操作、权限键、Contract 及 Document 的真实资源范围，以及该快照中最早的授权时间边界（包括身份凭据与角色绑定到期）。若不存在时间限制，则以准备过期时间为上限。依赖读失败返回 503，视图改变或授权过期时明确拒绝，客户端重新 Prepare。签署使用同一快照流程，其中无 DI 来源时省略 DI；Apply 始终包含 DI。并发的 Owner 变更如落在快照准入后的时间点，按后续动作处理。S4 使用实际适配器交错测试在第一读、决策、第二读前发生的撤权/失效/修订推进，以及准入点后并发的约定结果。没有跨 Owner 写事务或查私有表的替代路径。
+
+Contract 在本地事务中按 `expected_version` 做 CAS，并在条件更新消费确认凭据前检查数据库时钟早于准备和授权到期时间。凭据、幂等结果、Candidate 已应用唯一记录、版本/签署、审计与 Outbox 原子提交。并发中的失败方不写版本。事务前崩溃可重试，事务后使用同幂等键经重新授权读取原结果。完成通知通过现有 Outbox；首轮只需这一用途，无异步跨上下文写入、Inbox 消费或新流程引擎。日志、事件和审计不保存 nonce 或 Preview digest 可重放凭据。
 
 ## 权限与内容边界
 
-角色是由租户管理者经 PLAN-0013 创建与绑定的模板，S3 fixtures 通过同一生产途径设置。无默认业务授权和万能用户。
+角色由租户管理者通过 PLAN-0013 创建与绑定，S3 fixtures 通过同一生产途径设置。v1 模板为 Viewer（`contract.read`、`document.read`）、Editor（Viewer 权限加 `contract.create`、`contract.update`）、Reviewer（Viewer 权限加 `contract.review`、`document.review`）、Signer（Viewer 权限加 `contract.sign`）。每个相关资源都必须独立满足权限和 scope。Tenant 或组织范围按绑定生效，`resource-type` 或精确 `resource` 分别使用 `contract` 与 `document` 资源类型。组织范围用于受管文件时只采用服务器从同一受管合同获得的组织。无默认业务授权，兼容治理权限桥不授予这些键。
 
 | 操作 | 权限与资源 |
 | --- | --- |
 | 列表/详情/版本 | `contract.read`，按角色绑定的 tenant、organization-unit、resource-type 或具体 contract。数据库先应用可见范围再分页，组织与租户状态由现有 Policy/Identity 决策。 |
-| 新建 | `contract.create`，允许 tenant 或目标 organization-unit，创建前确认目标组织有效。 |
-| 编辑、关联、Prepare 与 Execute | `contract.update`，具体合同范围。关联、Prepare 与 Execute 另需所涉 `document.read`。 |
-| 记录已签署 | `contract.sign`，显式授予 Signer，具体合同授权同时需 `contract.read` 和来源 `document.read`。 |
-| 提取与审阅 | 受管文档创建 Job 需 `contract.update` 与 `document.read`。读 Job/候选需 `contract.read` 与 `document.read`。写 DI Review 需 `contract.review` 与 `document.review`。 |
-| 读内容预览 | `contract.read` 与 `document.read` 联合允许，历史版本须在访问的合同历史中存在同一修订引用。 |
+| 新建 | `contract.create`，允许 tenant 或目标 organization-unit。创建前确认目标组织有效。新建的幂等结果按该组织范围重检，且对返回的合同检查 `contract.read`。 |
+| 编辑、受管上传 | `contract.read` 与 `contract.update`，具体合同范围。文件由 DM 创建，上传仅要求目标 Draft 的读取与更新授权。 |
+| 关联 | `contract.read` 与 `contract.update`，加目标受管文档 `document.read`。 |
+| Apply 的 Prepare、Preview、Confirm / Execute 和幂等重放 | `contract.read` 与 `contract.update`，加来源 `document.read`。Preview、确认和重放严格绑定原主体，即使同租户同权限的其他人也不可读取原准备。 |
+| Sign 的 Prepare、Preview、Confirm / Execute 和幂等重放 | `contract.read` 与 `contract.sign`，加来源 `document.read`。同样绑定原准备主体。 |
+| 提取、取消与审阅 | 受管 Job 创建和取消需 `contract.read`、`contract.update`、`document.read`。列表、Job 和候选读取需 `contract.read`、`document.read`。写 DI Review 需 `contract.read`、`contract.review`、`document.read`、`document.review`。 |
+| 读内容预览 | `contract.read` 与 `document.read` 联合允许。来源须是当前关联或已授权读取的合同历史中的同一修订。 |
 
-激活受用例消费的 reserved 键，增加 `contract.sign`。保留 `contract.archive`。合同资料按 Confidential 处理。v1 接受在授权合同上传入口创建受管文档，由 Document Owner 在发布元数据前在同一事务持久化合同 `ResourceRef` 访问范围。历史普通文档若无该受管标记，不能直接关联。文档 Owner 以受管标记为准，旧的 document list/detail/upload、processing list/detail/candidate/review/cancel 及 CLI/MCP 可达路径也必须经过该边界，现行普通文档协议保持兼容。未授权的文档引用不出现在列表及候选中。应用的基线是活跃修订，预览授权则允许检查明确绑定的历史修订。状态不明时拒绝。相关协作作为跨上下文公开契约需要 [ADR-0030](../../adr/ADR-0030-contract-source-and-apply-authority.md)。
+激活受用例消费的 reserved 键，增加 `contract.sign`。`contract.archive` 保持 reserved。合同资料按 Confidential 处理。v1 在授权的合同上传入口创建受管文档，由 DM 在原有文档元数据本地事务内持久化合同 `ResourceRef`。历史普通文档必须经受管上传才能作为 v1 来源。既有文档列表、详情、上传和 DI Job 列表、详情、候选、审阅、取消均走同一受管权限路径，CLI/MCP 经同一公开应用入口执行。失败的受管上传幂等重放不应退回至普通上传查询。DM/DI 负责对应读模型的范围约束。
+
+`/operations/overview` 的文档总数、近期 Job、状态计数、Finding 和审计摘要按调用者可见范围计算，在 limit、count 及分页前执行过滤。一般审计与治理的公开入口同样先满足原权限，且对含受管资源引用的输出执行 Contract/Document 范围检查。找不到可信受管范围时隐藏该项。普通历史文档未声明受管时沿用原授权协议；受管路由和存在关联的资源在无法判断状态时 fail-closed。受管资源旁路测试覆盖普通 API、列表/总览统计、审计引用、CLI/MCP、同租户错主体与错合同。相关协作作为跨上下文公开契约需要 [ADR-0030](../../adr/ADR-0030-contract-source-and-apply-authority.md)。
 
 ## Application 与 HTTP v1
 
@@ -57,21 +69,40 @@ DI 的 `ReviewedCandidateRef` 绑定 `job_id`、`candidate_id`、`candidate_vers
 | `GetContractDetail` / `ListContractVersions` | `GET /contracts/{id}` 200，返回权限可见字段、状态、当前聚合及内容版本；`GET /contracts/{id}/versions` 200，分页返回版本、记录时间、字段快照、出处与签署记录。 |
 | `UploadContractDocument` / `LinkDocumentRevision` | `POST /contracts/{id}/documents/upload` 201，沿用 multipart 上传限制并由 DM 返回受管文档修订；`POST /contracts/{id}/document-link` 200，输入 document_id、revision_id、content_revision、expected_version。 |
 | `ReadContractDocumentPreview` | `GET /contracts/{id}/documents/{document_id}/revisions/{revision_id}/preview` 200。DM 验证内容完整性并返回授权的有界 UTF-8 内容，`text/plain; charset=utf-8`，`Cache-Control: no-store`，`X-Content-Type-Options: nosniff`。文件中 HTML 只按文字展示。单次上限 256 KiB，超限 413。 |
-| `UpdateContractDraftFields` / `RecordContractVersionSigned` | `PATCH /contracts/{id}/draft` 200，完整字段和 expected_version；`POST /contracts/{id}/sign` 200，version_no、expected_version。 |
-| `PrepareCandidateApply` / `PreviewCandidateApply` | `POST /contracts/{id}/candidate-applications` 201，job_id、candidate_id、candidate_version、selected_fields、expected_version；`GET /contracts/{id}/candidate-applications/{preparation_id}` 200，呈现正式值差异、候选来源和过期时间。 |
-| `ApplyCandidate` | `POST /contracts/{id}/candidate-applications/{preparation_id}/confirm` 200，显式确认冻结预览与 expected_version，返回新版本。服务器验证准备单用途身份和摘要。 |
+| `UpdateContractDraftFields` | `PATCH /contracts/{id}/draft` 200，完整字段和 `expected_version`。 |
+| `PrepareCandidateApply` / `PreviewCandidateApply` | `POST /contracts/{id}/candidate-applications` 201，`job_id`、`candidate_id`、`candidate_version`、`selected_fields`、`expected_version`；`GET /contracts/{id}/candidate-applications/{preparation_id}` 200，返回冻结的准备单预览。 |
+| `ApplyCandidate` | `POST /contracts/{id}/candidate-applications/{preparation_id}/confirm` 200，确认体见下文，返回 `{ contract_id, aggregate_version, version_no, applied_fields }`。 |
+| `PrepareContractSignature` / `PreviewContractSignature` | `POST /contracts/{id}/signatures` 201，`version_no`、`expected_version`；`GET /contracts/{id}/signatures/{preparation_id}` 200，返回冻结的准备单预览。 |
+| `RecordContractVersionSigned` | `POST /contracts/{id}/signatures/{preparation_id}/confirm` 200，确认体见下文，返回 `{ contract_id, aggregate_version, version_no, signed_at, signed_by }`。 |
 
-现有 DM/DI 路径继续使用 `POST /documents/{document_id}/processing-jobs`、`GET /processing-jobs/{job_id}`、`GET .../candidate`、`POST .../review`，其中创建与 Review 使用各自 Idempotency-Key。Read DTO 与 Owner 私有数据结构独立。cursor 封套绑定 tenant、过滤器、排序键、版本并经服务器校验。
+现有 DM/DI 路径包括 `POST /documents/{document_id}/processing-jobs`、`GET /processing-jobs/{job_id}`、`GET .../candidate`、`POST .../review`、`POST .../cancel`。创建、审阅和取消保留各自已发布写入形状，增加受管授权检查。Read DTO 与 Owner 私有数据结构独立。cursor 封套绑定 tenant、过滤器、排序键、版本并经服务器校验。
 
-- 每个 POST/PATCH 均接受并要求 `Idempotency-Key`，以 tenant、principal、用例、key 唯一，规范化请求指纹决定是否冲突。同 key+指纹返回已授权可重放的原状态和结果，保留 24 小时。正式 Apply 永久防重复键为 tenant、contract、candidate、candidate_version；命中后新键得到冲突。Prepare 过期单不可重启，创建新单需新键。
-- 写入使用正整数 `expected_version`，第一次新建除外。确认凭据在执行和重放前都检查当前角色，留存结果不绕过访问控制。相同幂等请求成功后即便准备单过期仍可在保留期重放原响应。
-- 401 未认证，403 当前主体缺公开操作权限，404 无权知道或不存在的资源。409 `CONTRACT_VERSION_CONFLICT`、`CANDIDATE_STALE`、`CONTENT_REVISION_MISMATCH`、`SIGNED_VERSION_IMMUTABLE`、`APPLY_ALREADY_COMMITTED`、`CONFIRMATION_EXPIRED`、`IDEMPOTENCY_KEY_REUSE`。422 `EVIDENCE_MISSING`、`CONTRACT_VALIDATION_FAILED`。依赖错误只见稳定的 503。请求及追踪 ID 按全局标准。
-- 事件 `contract.created.v1`、`contract.document_revision_linked.v1`、`contract.version_created.v1`、`contract.fields_applied.v1`、`contract.version_signed.v1` 携带标准 envelope、contract_id、aggregate_version、version_no 和操作必要的结构化引用。拒绝属于保留审计事实，业务事件仅代表已提交变化。签署/候选拒绝审计只写安全 ID 和错误码。
-- OpenAPI 与事件 schema 随 S3/S4 可调用契约提交，兼容门禁锁定已发布 v1 形状。S5 按已发布契约增补强类型客户端、使用 Astryx。不改现有请求头、载荷语义、主题状态、CSS 层级和确认绑定。等待实际 Apply、权限控制的内容预览、DI Review 完成再实现写入 UI。
+- Prepare 201 响应为 `{ preparation_id, expires_at }`。Preview 200 为 `{ preparation_id, action, contract_id, version_no, expected_version, risk, impact, expires_at, preview_digest, confirmation_nonce }`。`action` 为 `apply` 或 `sign`，`risk` 恒为 `high`。`impact` 的 Apply 形状为 `{ kind: "apply", candidate_id, candidate_version, review_id, changes }`，`changes` 是按字段键排序的 `{ field, from, to, evidence: { revision_id, line_start, line_end } }` 数组。`from` / `to` 使用该字段正式类型或 `null`。Sign 形状为 `{ kind: "sign", revision_id, from: "draft", to: "signed" }`。
+- Confirm JSON 精确为 `{ expected_version, preview_digest, confirmation_nonce }`。`preview_digest` 是小写十六进制 SHA-256，`confirmation_nonce` 是 32 字节 CSPRNG 值的无填充 base64url。摘要域为 `contract_action_preview.v1`，哈希输入是由域、动作、准备 ID、租户、主体、合同 ID、`version_no`、`expected_version`、风险、预计影响、来源摘要、UTC 到期时间、nonce 摘要（原始 32 字节的 SHA-256）、原始 request_id、trace_id 构成的紧凑 UTF-8 JSON 数组。`impact` 使用上面固定键顺序和已规范化字段。来源摘要为 `contract_action_source.v1`、`document_id`、`revision_id`、`content_revision`、Document SHA-256 和 `[job_id, run_no, candidate_id, candidate_version, review_id]` 的紧凑 UTF-8 JSON 数组 SHA-256。Sign 最后一项使用 `null`。服务端从持久化记录和新 Owner 读结果自行计算，并恒定时间校验 nonce 与摘要。客户端只回送 Preview 返回值。错误摘要或 nonce 返回 `CONFIRMATION_MISMATCH`，未消耗记录。准备 ID 与主体不匹配返回 404。
+- 新合同 API 的所有 POST/PATCH 均要求 `Idempotency-Key`，以 tenant、principal、命令、key 唯一。请求指纹绑定租户、主体、用例名、合同/文档/准备等路径 ID 及规范化请求体，multipart 将内容 SHA-256、文件名和 MIME 加入指纹。相同 key 与指纹在授权重检后返回原状态及结果，保留 24 小时。正式 Apply 永久防重复键为 tenant、contract、candidate、candidate_version；换 key 重复应用返回冲突。已使用的 Sign 准备单换 key 重放也返回冲突。Prepare 过期后必须使用新 key 创建。
+- 合同聚合写入与 Apply/Sign 两个 Prepare 使用正整数 `expected_version`，由已有源快照检查，确认时重新 CAS。`CreateContract` 创建版本 1。`UploadContractDocument` 仅写 DM，检查目标可授权的 Draft 状态，无 `expected_version`；并发签署后即使已上传文件也不能再关联或影响已签版本。原 DM/DI 路径继续使用各自已发布的并发契约。命中已有幂等结果时重检当前权限与来源可读范围，重放不会再次执行原命令，即便准备单过期。撤权、主体变化或来源访问失效时不能通过重放获得结果。
+- 401 未认证，403 当前主体缺公开操作权限，404 无权知道或不存在的资源。409 `CONTRACT_VERSION_CONFLICT`、`CANDIDATE_STALE`、`CONTENT_REVISION_MISMATCH`、`SIGNED_VERSION_IMMUTABLE`、`APPLY_ALREADY_COMMITTED`、`CONFIRMATION_EXPIRED`、`CONFIRMATION_CONSUMED`、`CONFIRMATION_MISMATCH`、`AUTHORITY_STATE_CHANGED`、`IDEMPOTENCY_KEY_REUSE`。422 `EVIDENCE_MISSING`、`CONTRACT_VALIDATION_FAILED`。413 `PREVIEW_TOO_LARGE`。依赖不可用返回 503 `CONTRACT_DEPENDENCY_UNAVAILABLE`。请求及追踪 ID 按全局标准。
+- OpenAPI 与事件 schema 随 S3/S4 可调用契约提交，兼容门禁锁定已发布 v1 形状。S5 按已发布契约增补强类型客户端、使用 Astryx。保持现有请求头、载荷语义、主题状态、CSS 层级和确认绑定。实际 Apply、权限控制的内容预览、DI Review 完成后实现写入 UI。
+
+### Contract 事件 v1
+
+每个事件使用标准 envelope，`schema_version = 1`，`producer = "contract"`，`subject_ref` 为目标 Contract ResourceRef，`occurred_at` 为 RFC 3339，标识为 UUID 及正整数版本。公共 payload 必填字段为 `contract_id: UUID`、`aggregate_version: i64`、`version_no: i64`。表内字段均为该公共 payload 的新增必填字段。`changed_fields` 是按键排序的正式字段枚举数组，成员仅为 `title`、`amount`、`effective_on`、`expires_on`。`source_kind` 为 `initial`、`manual` 或 `candidate`。
+
+| 命令 | 事件和基数 | 额外 payload |
+| --- | --- | --- |
+| 创建 | `contract.created.v1` × 1 | `organization_unit_id: UUID` |
+| 创建 | `contract.version_created.v1` × 1 | `source_kind: "initial"` |
+| 关联 | `contract.document_revision_linked.v1` × 1 | `document_id: UUID`, `revision_id: UUID`, `content_revision: i64` |
+| 手工更新 | `contract.version_created.v1` × 1 | `source_kind: "manual"` |
+| 应用 | `contract.version_created.v1` × 1 | `source_kind: "candidate"` |
+| 应用 | `contract.fields_applied.v1` × 1 | `candidate_id: UUID`, `candidate_version: i64`, `review_id: UUID`, `revision_id: UUID`, `changed_fields: string[]` |
+| 签署 | `contract.version_signed.v1` × 1 | `document_id: UUID`, `revision_id: UUID`, `signed_at: RFC 3339` |
+
+受管上传使用 Document Owner 的既有事件。准备、预览、拒绝及幂等重放不新发 Contract 事件。每个已提交命令在本地事务生成冻结的一组 event_id。Outbox 允许至少一次投递，重投同 event_id 不造成重复效果。事件按 Confidential 受控访问，仅携带上述引用。审计记录关联原始与执行 request/trace、版本、候选/审阅/修订标识和稳定拒绝码，字段值、正文、nonce、摘要凭据及存储位置不进入审计和事件。拒绝不得伪装为正式业务事件。
 
 ## 验收与回滚
 
-- S2 用纯 Domain 以及 Application Fake Port 证明状态、签署、重复及候选检查语义。S3 执行 PostgreSQL 真库契约（CAS、审计/Outbox 同事务、并发幂等）与 SQLite 单进程行为一致性。迁移仅追加各自 owner catalog 的新文件，保持已发布 SHA-256 和历史数据可读。
-- S4 使用每种纯文本、Markdown 和 JSON 至少两份可共享脱敏/合成合同，其中每种包含一个成功字段应用样本和一个缺失或冲突负例。固定样本清单含 SHA-256、字段预期和明确证据行。故障测试含旧版本、旧修订、撤权、任一来源变更、已签保护与幂等重放。S6 在真正的 API、数据库、对象存储和两个 Worker 上复验，额外执行授权外部 Provider 小样本；单独记录 fixture 与真实 Provider 结果。未配置授权 Provider 时这一项 BLOCKED。
+- S2 用纯 Domain 以及 Application Fake Port 证明状态、签署、重复及候选检查语义。S3 执行 PostgreSQL 真库契约（CAS、审计/Outbox 同事务、并发幂等）与 SQLite 单进程行为一致性。PostgreSQL 延用部署共享 `migrations/` 运行目录，只增同目录的新 owner 迁移。SQLite 按 Context 保留各自适配器的本地目录与单进程写入边界。保持既有迁移字节、校验清单历史项和历史数据可读。
+- S4 使用[固定合成样本](contract-v1-fixtures/README.md)，覆盖纯文本、Markdown、JSON 各一个成功字段应用样本和一个缺失或冲突负例。清单绑定 SHA-256、字段预期和证据行。故障测试含旧合同版本、同修订旧 Job、旧来源修订、撤权、授权到期、错合同、错主体、任一来源变更、伪造预览确认、已签保护、拒绝 purge 与幂等重放。S6 在真正的 API、数据库、对象存储和两个 Worker 上复验，额外执行授权外部 Provider 小样本。单独记录 fixture 与真实 Provider 结果。未配置授权 Provider 时该项 BLOCKED。
 - 性能样本为两个租户各 1,000 合同，50 并发，预热后每个端点至少 200 个请求，记录 Runner/数据库配置和原始计时。List p95 ≤ 300 ms、Detail ≤ 200 ms、Apply（不含抽取时间）≤ 500 ms。DI 停止时列表/详情/历史版本仍可读。RPO 为进程故障后已提交合同零丢失。RTO 为故障注入后服务重启 60 秒内可读取已提交数据，Outbox 在 Worker 恢复后 120 秒内可被观察。并发/崩溃与租户隔离门禁详见计划 §8–12。
 - 撤回路由发布或功能开关时保存合同版本、审阅和审计数据。仍受保护的文档继续执行访问约束。不会以回滚放宽历史文件访问。PR #19 的前端验证范围由 S5 接管，Web Office 编辑另行立项。
