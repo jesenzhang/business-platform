@@ -2,7 +2,7 @@
 
 > 文档 ID：PLAN-0017
 > 版本：0.1（评审稿）
-> 状态：**Proposed / NOT ACTIVE / 待独立评审**。本文件是文档计划，不授权编码、依赖安装、API 激活或部署。
+> 状态：**Proposed / NOT ACTIVE**。2026-11-19 的计划初审为 PASS WITH COMMENTS。2026-12-04 核查确认 Gate-0 PASS，Gate-1 尚待冻结与独立复审。
 > 日期：2026-11-19
 > 责任模块：Contract Management（正式字段与版本所有者）；协同：Document Management、Document Intelligence（`document-processing`）、Policy/IAM、Audit、Business Console Frontend
 > 计划基线：main @ e3d7c30（GitHub main HEAD；CI run 44310190041 未全绿）；计划分支 codex/contract-vertical-slice-plan 由该提交分出，本计划文档提交 73c5caa
@@ -15,7 +15,7 @@
 截至 2026-11-19，**P0 是恢复主干 CI 全绿**；**P1 是与 P0 并行编制并评审本合同业务垂直切片计划**。本计划先完成设计与评审，不激活实现。
 
 - 合同切片**无需等待 PLAN-0014 的 R2 准入**即可并行编制与评审；PLAN-0014 的 review/test 工作不替代本合同链路验证。
-- **主干 CI 全绿是进入本计划实现阶段的硬前置门禁**（见 §11 Gate-0）。CI 未恢复前只允许文档评审与测试设计，不允许写入口、迁移、API、Worker 或前端代码。
+- **主干 CI 全绿是进入本计划实现阶段的硬前置门禁**（见 §11 Gate-0）。Gate-0 已通过，实施仍须通过 Gate-1。
 - 不激活 PLAN-0006、不重开 PLAN-0009、不改变 PLAN-0014 状态、不合并或 push 任何分支。
 - 本计划不改变任何长期边界；若评审中发现需要新增 Bounded Context、变更所有权、公开契约语义或幂等/版本规则，先停下并通过 ADR，再恢复实现。
 
@@ -196,7 +196,7 @@
 
 | 阶段 | 步骤 | 门禁 / 证据 | 状态 |
 |---|---|---|---|
-| Gate-0（P0） | 恢复 main CI 全绿：处理 `44310190041` 中失败的 `PostgreSQL + MinIO + E2E contracts`（Initialize containers）与 `Security scanning`（`cargo audit --deny warnings`） | 主干 CI 10 作业全绿并记录 run ID；未全绿则**不得进入阶段 2 及以后** | P0，进行中 |
+| Gate-0（P0） | 验证刷新后 `origin/main` `15a2917dddf46fbd309603ef57b1309b0e86923d` | [主干 CI 44706479222](https://github.com/jesenzhang/business-platform/actions/runs/44706479222) 的十项作业全部通过，含原先失败的 PostgreSQL + MinIO + E2E contracts 和 Security scanning。[逐作业证据](../../reports/2026-12-04-S0-MAINLINE-BASELINE.md#主干-ci) | **PASS，2026-12-04** |
 | Gate-1（P1 并行） | 完成本计划与 PR #19 重评估的 Owner/独立评审；冻结字段集、版本规则、API/Event、权限键、签署定义、SLO 目标 | 评审记录；若需改边界/契约先建 ADR；本计划保持 Proposed / NOT ACTIVE | P1，进行中 |
 | 阶段 2 | Contract Domain + Application 用例与端口骨架（不接 HTTP、不启 Worker） | Domain 单测 + Application Fake Port 测试；架构依赖检查 | 未开始 |
 | 阶段 3 | 持久化适配器与 `contract` 迁移命名空间；Outbox/Inbox、幂等存储、版本并发 | 真实 PG + MinIO 契约测试、幂等/冲突/重放测试、迁移兼容性 | 未开始 |
@@ -217,7 +217,8 @@
 
 ### 12.2 完成定义（DoD）
 
-- [ ] Gate-0 主干 CI 全绿且有 run ID 证据；所有 Rust 门禁与架构 Fitness 全绿（无 `NOT RUN`/`BLOCKED` 遗留）。
+- [x] Gate-0 主干 CI 全绿且有 run ID 证据。
+- [ ] 实施候选的 Rust 门禁与架构 Fitness 全绿（无 `NOT RUN`/`BLOCKED` 遗留）。
 - [ ] 固定闭环六步 E2E 在 API/服务层通过；首轮脱敏纯文本/Markdown/JSON 样本与负例均有结果记录。
 - [ ] 五项验收（租户隔离、幂等、版本冲突、已签版本保护、审计追溯）有可复现测试与证据。
 - [ ] API/Event、OpenAPI、Schema、错误码、权限键、迁移清单与本文同步；需要 ADR 的变更已接受。
@@ -228,7 +229,7 @@
 
 **风险**
 
-1. Gate-0 CI 失败可能暴露基础设施/安全债（容器初始化、依赖漏洞），修复时间与所有权不在本计划内。
+1. 最新主干 CI 已关闭历史容器初始化和审计失败。若基线更新，重新核对新 SHA 的完整 CI。
 2. 权限键虽已目录化但为 reserved，缺少消费用例与 RoleBinding；点亮错误会造成越权或全量拒绝。
 3. Contract Apply 与 Document Content Read/Preview API 当前被阻断（PR #19 审阅事实），阶段 4/5 可能被推迟。
 4. 现有确定性抽取只产出标题/行数等有限字段与行级证据，可能不足以支撑真实合同字段应用；需评审最小字段集与证据阈值。
