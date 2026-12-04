@@ -41,7 +41,7 @@
 
 [手动触发的候选 CI 47254039983](https://github.com/jesenzhang/business-platform/actions/runs/47254039983) 的严格审计通过，Gitleaks 全 refs 历史扫描在不属于候选祖先的 PLAN-0014 分支证据中报五项检测，Trivy 跳过。常规 [PR #25](https://github.com/jesenzhang/business-platform/pull/25) 的 [PR CI 47254578930](https://github.com/jesenzhang/business-platform/actions/runs/47254578930) 安全扫描已通过，扫描配置和豁免保持原值。Gate-0 关闭条件为修复进入主干后核实其固定 SHA 的全部 CI 作业。
 
-PR #25 十项 CI 全部通过后，以匹配独立评审的 head SHA 合入。合入后的 `origin/main` 为 `00c0ab53f2d4439a67bc86d998de5f5541262124`。相对观测起点的唯一内容变化为 `Cargo.lock` 上的三个补丁版本，分支处置建议仍适用。[新主干 CI 47255857911](https://github.com/jesenzhang/business-platform/actions/runs/47255857911) 正在运行。
+PR #25 十项 CI 全部通过后，以匹配独立评审的 head SHA 合入。合入后的 `origin/main` 为 `00c0ab53f2d4439a67bc86d998de5f5541262124`。相对观测起点的唯一内容变化为 `Cargo.lock` 上的三个补丁版本，分支处置建议仍适用。[新主干 CI 47255857911](https://github.com/jesenzhang/business-platform/actions/runs/47255857911) 状态为 `completed / success`，十项全部通过，Gate-0 PASS。
 
 ## 分支与 PR 处置
 

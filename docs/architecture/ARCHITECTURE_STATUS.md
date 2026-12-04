@@ -2,8 +2,8 @@
 
 > 文档类型：Living Document
 > 最后更新：2026-12-04
-> 当前基线（2026-12-04）：`origin/main` `00c0ab53f2d4439a67bc86d998de5f5541262124`，[主干 CI 47255857911](https://github.com/jesenzhang/business-platform/actions/runs/47255857911) 待完成。[S0 事实基线与分支处置](../reports/2026-12-04-S0-MAINLINE-BASELINE.md)
-> 当前计划：PLAN-0017 Proposed / NOT ACTIVE，Gate-1 PASS，Gate-0 待审计修复后的主干 CI。PLAN-0014 并行 Active / Review-first，R2 BLOCKED。PLAN-0006 Revision 1 Proposed / BLOCKED。
+> 当前基线（2026-12-04）：`origin/main` `00c0ab53f2d4439a67bc86d998de5f5541262124`，[主干 CI 47255857911](https://github.com/jesenzhang/business-platform/actions/runs/47255857911) 十项全部通过。[S0 事实基线与分支处置](../reports/2026-12-04-S0-MAINLINE-BASELINE.md)
+> 当前计划：PLAN-0017 Active，Gate-0 和 Gate-1 均 PASS。PLAN-0014 并行 Active / Review-first，R2 BLOCKED。PLAN-0006 Revision 1 Proposed / BLOCKED。
 > 集成方式：GitHub PR merge
 > Analytics/Visualization：Baseline 已建立，运行时尚未实现
 > SaaS Platform：2026-09-23 经 ADR-0025 Accepted，`SAAS_PLATFORM_ARCHITECTURE.md` 与 `SAAS_MODULE_STANDARD.md` 已晋升 Baseline；复用现有 BusinessModuleManifest/compiler 与 PLAN-0013 IAM，不激活新 runtime
@@ -575,7 +575,7 @@ Integrated / Archived：独立审阅修订（C1 + M1-M5）完成后经 PR #17 �
 
 ### Contract Business Vertical Slice
 
-[PLAN-0017](../plans/current/PLAN-0017-contract-business-vertical-slice.md) 已建立，前置 PLAN-0013 已集成。完成当前主干审计修复和固定 SHA 的独立契约评审后进入实施。切片复用 Identity/Authorization、Document Revision/Evidence、Business Application Contract 和 Business Console。
+[PLAN-0017](../plans/current/PLAN-0017-contract-business-vertical-slice.md) 已激活。切片复用已集成的 Identity/Authorization、Document Revision/Evidence、Business Application Contract 和 Business Console。
 
 ### 依赖与前端基线
 

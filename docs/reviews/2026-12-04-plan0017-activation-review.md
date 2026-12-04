@@ -30,4 +30,4 @@
 - **架构与安全：PASS。** 只有首尾版本闭合才成立准入，已观察到的变化必须拒绝。签署复核已封存的 Contract 出处和 DM 当前修订。缺少来源权限时稳定隐藏来源标识。
 - **范围与验收：PASS。** 固定样本、事件个数、审批与正式写入、签署及前端依赖符合 v1 范围。重放保持一份正式版本和每类一个事件 ID。
 
-两位 reviewer 分别核查该 SHA，`git diff --check` 通过，合同业务代码和应用测试仍为 NOT RUN。Gate-1 的设计评审已完成，激活还须复核当前主干 CI。
+两位 reviewer 分别核查该 SHA，`git diff --check` 通过。设计评审结束时合同业务代码和应用测试为 NOT RUN。2026-12-04 核实固定主干 `00c0ab53f2d4439a67bc86d998de5f5541262124` 的 [CI 47255857911](https://github.com/jesenzhang/business-platform/actions/runs/47255857911) 十项全部通过，PLAN-0017 正式转为 Active。
