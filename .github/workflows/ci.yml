@@ -248,6 +248,7 @@ jobs:
           cargo test -p policy-postgres --test perf_authorize --all-features -- --include-ignored --nocapture --test-threads=1
           cargo test -p runtime-migration --all-features
           cargo test -p audit --all-features
+          cargo test -p audit-postgres --test timestamp_round_trip --all-features -- --include-ignored
           cargo test -p data-integrity --all-features
           cargo test -p data-repair --all-features
           cargo test -p runtime-governance --all-features

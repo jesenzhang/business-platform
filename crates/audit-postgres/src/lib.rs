@@ -236,10 +236,12 @@ pub async fn append_postgres_in_transaction(
     .fetch_one(&mut *connection)
     .await
     .map_err(|_| AuditError::Persistence)?;
-    let event =
-        event
-            .clone()
-            .with_chain_metadata(sequence, chrono::Utc::now(), 1, Some(previous))?;
+    let event = event.clone().with_microsecond_chain_metadata(
+        sequence,
+        chrono::Utc::now(),
+        1,
+        Some(previous),
+    )?;
     sqlx::query("INSERT INTO audit_events (id, tenant_id, action, resource_type, resource_id, details, trace_id, created_at, occurred_at, recorded_at, stream_sequence, chain_version, operation_id, actor_type, actor_id, correlation_id, causation_id, reason, result, failure_code, before_hash, after_hash, changed_fields, schema_version, previous_hash, record_hash) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25)")
         .bind(event.id())
         .bind(event.tenant_id())
