@@ -37,7 +37,9 @@ A1–A4 是有边界的修复候选，每项从最新主干建独立提交并按
 
 ### A1 执行记录
 
-本地独立分支 `codex/plan-0014-document-replay-tenant` 的固定候选 `2aa4d5cbbe7ba2f757319dfe8c042243e73a58e6`，基于任务起始主干 `15a2917`。只修改两个 Document 适配器与各自契约测试。基线中的错绑持久关系使新负例失败，加入租户关联谓词和重建后的租户复核后通过。SQLite 9 项通过。真实 PostgreSQL 18.4 的 `query_contracts` 两项通过。全仓格式、检查、Clippy 和 Architecture Fitness 通过。独立代码复核核对了两个适配器的租户限定、失败时事务无新增副作用的断言和变更范围，未发现阻塞。首次全仓测试在无关的可执行文件链接上遭遇 Windows MSVC 错误，单独复测结果另记。分支整体集成、R2 独立装卸和升级回滚仍无验收。
+独立分支 `codex/plan-0014-document-replay-tenant` 的首个固定候选 `2aa4d5cbbe7ba2f757319dfe8c042243e73a58e6`，基于任务起始主干 `15a2917`。只修改两个 Document 适配器与各自契约测试。基线中的错绑持久关系使新负例失败，加入租户关联谓词和重建后的租户复核后通过。SQLite 9 项通过，真实 PostgreSQL 18.4 的 `query_contracts` 两项通过。全仓格式、检查、Clippy、测试和 Architecture Fitness 通过。首次全仓测试遇到 Windows MSVC 链接错误，限制并行度为 2 后通过。独立代码复核核对了两个适配器的租户限定、失败时事务无新增副作用的断言和变更范围。
+
+已将修复后的主干 `00c0ab5` 纳入该分支。更新候选 `6f416b3bfb4ca1621aeae9b8a2fbbe1dafbf21ce` 的四文件相对补丁经逐字节核对一致，当前严格审计 PASS。[Draft PR #26](https://github.com/jesenzhang/business-platform/pull/26) 的[固定候选 CI](https://github.com/jesenzhang/business-platform/actions/runs/47256535523) 已启动。A1 尚未集成，R2 独立安装、升级和回滚仍待实栈证据。
 
 ## PR #20 CI 与冲突关闭条件
 
