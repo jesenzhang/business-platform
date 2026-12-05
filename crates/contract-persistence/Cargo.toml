@@ -1,0 +1,28 @@
+[package]
+name = "contract-persistence"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+audit = { workspace = true }
+audit-postgres = { workspace = true }
+audit-sqlite = { workspace = true }
+contract = { workspace = true }
+async-trait = { workspace = true }
+base64 = { workspace = true }
+chrono = { workspace = true }
+hex = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sqlx = { workspace = true }
+uuid = { workspace = true }
+
+[package.metadata.architecture]
+bounded_context = "contract-management"
+layer = "infrastructure"
+role = "persistence-adapter"
+data_owner = "contract-management"
+
+[lints]
+workspace = true

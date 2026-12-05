@@ -18,7 +18,7 @@
 
 尚未完整实现的关键能力：
 
-- **真实业务模块**：Contract 仍为骨架，Finance、Approval、Legal、Project 未交付正式业务切片。
+- **业务切片**：Contract 已在交付分支实现领域与应用用例，完整闭环待验收。Finance、Approval、Legal、Project 未交付正式业务切片。
 - **Enterprise AI Workspace**：Workspace/Turn/AgentRun/Capability/Observation 尚未实现；现有 MCP adapter 不等于完整 Agent Runtime。
 - Analytics/Semantic Runtime、Knowledge/RAG、通用 Workflow、Generated App Sandbox 尚未实现。
 

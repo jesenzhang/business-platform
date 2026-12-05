@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 
 use chrono::{DateTime, Duration, Utc};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::Digest as _;
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
@@ -80,7 +80,7 @@ pub struct ConfirmInput {
     pub confirmation_nonce: [u8; 32],
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(untagged)]
 pub enum FieldValue {
     Text(String),
@@ -105,14 +105,14 @@ impl FieldValue {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct EvidenceLocation {
     pub revision_id: Uuid,
     pub line_start: u32,
     pub line_end: u32,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct FieldChange {
     pub field: FieldName,
     pub from: Option<FieldValue>,
@@ -120,7 +120,7 @@ pub struct FieldChange {
     pub evidence: EvidenceLocation,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case", tag = "kind")]
 pub enum ApprovalImpact {
     Apply {
@@ -203,7 +203,8 @@ impl Preparation {
         }
     }
 
-    fn rejection_context(&self) -> RejectionContext {
+    /// Safe audit references for a prepared operation.
+    pub fn rejection_context(&self) -> RejectionContext {
         let (candidate, review_id) = match (&self.action, &self.impact) {
             (Action::Apply { candidate, .. }, ApprovalImpact::Apply { review_id, .. }) => {
                 (Some(*candidate), Some(*review_id))
@@ -298,6 +299,7 @@ impl<S: ContractStore, A: Authority> ContractService<S, A> {
             let expires_at = effect
                 .performed_at
                 .checked_add_signed(Duration::minutes(5))
+                .and_then(|value| DateTime::from_timestamp_micros(value.timestamp_micros()))
                 .ok_or(Error::InvalidRequest)?;
             let mut nonce = [0; 32];
             getrandom::fill(&mut nonce).map_err(|_| Error::Unavailable)?;

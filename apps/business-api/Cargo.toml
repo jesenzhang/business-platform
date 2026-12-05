@@ -9,6 +9,8 @@ name = "business-api"
 path = "src/main.rs"
 
 [dependencies]
+contract = { workspace = true }
+contract-persistence = { workspace = true }
 tokio = { workspace = true }
 axum = { workspace = true }
 tower = { workspace = true }

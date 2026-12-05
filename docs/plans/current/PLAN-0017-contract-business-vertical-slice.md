@@ -72,7 +72,7 @@
 
 ## 4. 架构影响
 
-- **边界不变**：不新增 Bounded Context、不拆微服务；沿用模块化单体。`crates/contract/src/lib.rs` 当前仅为 TODO 骨架，S2 在该 crate 内实现 Domain/Application 与端口，S3/S4 在现有外层边界加入适配器和 Delivery，迁移文件标注 `contract` 命名空间。
+- **模块边界**。沿用模块化单体。S2 在 `crates/contract` 内实现 Domain、Application 与端口。S3/S4 在外层加入存储适配器与 Delivery，Contract 迁移沿用自身命名空间。
 - **依赖方向**：Domain 不依赖 Axum/SQLx/Reqwest/SDK/`apps/*`；Application 只依赖 Domain 与端口；API 只做协议转换；Infrastructure 实现端口；`apps/*` 作为 composition root 装配。核心层不得引用 Document Management / document-processing 的私有 Row。
 - **跨上下文方式**：Contract ↔ Document Management ↔ Document Intelligence 仅通过公开 Application API、版本化集成事件、幂等消费者；同一上下文内使用本地事务 + Outbox；**禁止跨上下文共享写事务、私有表 FK、任意 JOIN 或共享可变 BusinessBase 表**。
 - **进程编排**：首个闭环通过同步 Application 用例、Contract 单用途准备记录与本地事务协调。DI 继续独立运行固定 durable 工作流，Outbox 发布已发生的事实。
@@ -133,7 +133,7 @@
 6. **E2E（首轮脱敏样本）**：固定闭环全链路；纯文本/Markdown/JSON 各自成功路径 + 负例；重复事件、审阅冲突、旧版本提交、已签保护；前端 Playwright 需真实或确定性授权 fixture，否则记 `BLOCKED/NOT RUN`。
 7. **依赖/安全扫描**：secret、漏洞、许可证、镜像扫描；前端依赖 lockfile/license 记录。
 
-S1 为契约评审，合同业务测试 **NOT RUN**。实现阶段按 §11 门禁逐项执行并记录证据。
+S1 的独立评审范围为实施契约。各实现阶段按 §11 记录合同业务测试与其他实际门禁的证据。
 
 ## 11. 分阶段步骤与依赖门禁
 

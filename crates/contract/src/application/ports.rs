@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::domain::{
@@ -13,7 +13,7 @@ use crate::domain::{
 use super::{digest, Action, ActionKind, Approval, Error, Preparation, VerifiedAction};
 
 /// A trusted request context, never populated from a business request body.
-#[derive(Clone, Copy, Serialize)]
+#[derive(Clone, Copy, Deserialize, Serialize)]
 pub struct RequestIdentity {
     pub tenant_id: Uuid,
     pub principal_id: Uuid,
@@ -53,7 +53,7 @@ impl RequestIdentity {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Target {
     pub tenant_id: Uuid,
     pub organization_unit_id: Uuid,
@@ -81,7 +81,7 @@ pub enum Operation {
     Confirm(ActionKind),
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum ReplayAccess {
     Create {
         organization_unit_id: Uuid,
@@ -280,7 +280,7 @@ impl WriteKey {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum Response {
     Contract {
         target: Target,

@@ -43,7 +43,7 @@ A1–A4 是有边界的修复候选，每项从最新主干建独立提交并按
 
 ### A2 执行记录
 
-在真实 PostgreSQL 上，主干可写入含纳秒的事件，数据库回读时截断至微秒，原链哈希校验失败。候选 `ffce5427f4959161ef1acef10018624682b38726` 的三个 PostgreSQL 写入点统一在计算哈希前采用数据库精度。真实 PostgreSQL 原负例转绿，五个审计单测和固定树 `d30dd34b2f78677647df553dc43d63fc681b0c7a` 的独立复审通过。SQLite 的历史签名、重新载入和迁移保持原字节。已提交 [Draft PR #28](https://github.com/jesenzhang/business-platform/pull/28) 和[候选 CI 47335015324](https://github.com/jesenzhang/business-platform/actions/runs/47335015324)。
+在真实 PostgreSQL 上，主干可写入含纳秒的事件，数据库回读时截断至微秒，原链哈希校验失败。候选 `ffce5427f4959161ef1acef10018624682b38726` 的三个 PostgreSQL 写入点统一在计算哈希前采用数据库精度。真实 PostgreSQL 原负例转绿，五个审计单测和固定树 `d30dd34b2f78677647df553dc43d63fc681b0c7a` 的独立复审通过。SQLite 的历史签名、重新载入和迁移保持原字节。[Draft PR #28](https://github.com/jesenzhang/business-platform/pull/28) 的[候选 CI 47335015324](https://github.com/jesenzhang/business-platform/actions/runs/47335015324) 十项全部通过。S3 复用这个范围有限的修复，交付分支的独立移植提交为 `1a1a753`。
 
 ## PR #20 CI 与冲突关闭条件
 

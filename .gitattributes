@@ -4,3 +4,9 @@
 # byte for byte. A CRLF conversion on Windows makes the check fail, so this
 # generated file is always checked out with LF.
 apps/business-console/src/astryx-themes.ts text eol=lf
+
+# PLAN-0017 migration ledgers verify the SQL bytes across checkouts.
+migrations/020_contract_v1.sql text eol=lf
+migrations/021_contract_permissions.sql text eol=lf
+crates/contract-persistence/migrations/001_contract_v1.sql text eol=lf
+crates/policy-sqlite/migrations/002_contract_permissions.sql text eol=lf

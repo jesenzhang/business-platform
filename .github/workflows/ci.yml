@@ -249,6 +249,8 @@ jobs:
           cargo test -p runtime-migration --all-features
           cargo test -p audit --all-features
           cargo test -p audit-postgres --test timestamp_round_trip --all-features -- --include-ignored
+          cargo test -p business-api --test contract_persistence --all-features -- --include-ignored --test-threads=1
+          cargo test -p business-api --test contract_policy --all-features -- --include-ignored --test-threads=1
           cargo test -p data-integrity --all-features
           cargo test -p data-repair --all-features
           cargo test -p runtime-governance --all-features

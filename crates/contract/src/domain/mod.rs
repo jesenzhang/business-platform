@@ -3,7 +3,7 @@ mod ids;
 mod source;
 
 use chrono::{DateTime, Utc};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub use fields::{CandidateValue, Currency, FieldName, Fields, Money};
@@ -42,7 +42,7 @@ pub enum ContractError {
     NoChange,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ContractStatus {
     Draft,
@@ -116,7 +116,7 @@ pub struct VersionState {
     pub recorded_by: PrincipalId,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Signature {
     pub version_no: i64,
     pub signed_at: DateTime<Utc>,

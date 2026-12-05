@@ -477,6 +477,7 @@ Assert-MigrationManifest "crates/document-processing-sqlite/migrations" "crates/
 Assert-MigrationManifest "crates/identity-sqlite/migrations" "crates/identity-sqlite/migrations/MANIFEST.sha256"
 Assert-MigrationManifest "crates/organization-sqlite/migrations" "crates/organization-sqlite/migrations/MANIFEST.sha256"
 Assert-MigrationManifest "crates/policy-sqlite/migrations" "crates/policy-sqlite/migrations/MANIFEST.sha256"
+Assert-MigrationManifest "crates/contract-persistence/migrations" "crates/contract-persistence/migrations/MANIFEST.sha256"
 
 foreach ($required in @(
     "docs/README.md",
@@ -546,7 +547,7 @@ function Assert-SourceScan {
 # crates/architecture-check/src/lib.rs.
 Assert-SourceScan -Label "IAM role-authority scan" `
     -Directories @(
-        "crates/contract", "crates/customer", "crates/finance",
+        "crates/contract", "crates/contract-persistence", "crates/customer", "crates/finance",
         "crates/project", "crates/approval", "crates/workflow",
         "crates/agent-integration", "crates/notification",
         "crates/document", "crates/document-sqlite",
