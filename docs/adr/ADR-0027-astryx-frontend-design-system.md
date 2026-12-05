@@ -3,7 +3,7 @@
 > 状态：Accepted（S0–S5 已全部完成；Astryx 自 2026-11-18 起为 `apps/business-console` 的默认设计系统）
 > 日期：2026-11-18
 > 决策所有者：`apps/business-console` 前端表现层
-> 关联文档：`docs/plans/current/PLAN-0016-astryx-frontend-design-system-adoption.md`、`docs/reports/2026-11-18-ASTRYX-MIGRATION-S0-BASELINE.md`
+> 关联文档：[已归档 PLAN-0016](../plans/archive/2026/PLAN-0016-astryx-frontend-design-system-adoption.md)、[S0 基准](../reports/2026-11-18-ASTRYX-MIGRATION-S0-BASELINE.md)
 > 替代：无
 > 被替代：无
 

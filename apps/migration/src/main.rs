@@ -168,6 +168,9 @@ async fn run_sqlite_up(database_url: &str) -> anyhow::Result<()> {
     policy_sqlite::run_migrations(&pool)
         .await
         .context("failed to apply policy SQLite migrations")?;
+    contract_persistence::run_sqlite_migrations(&pool)
+        .await
+        .context("failed to apply Contract SQLite migrations")?;
     tracing::info!("All SQLite migrations applied successfully");
     Ok(())
 }
@@ -223,32 +226,68 @@ async fn run_sqlite_status(database_url: &str) -> anyhow::Result<()> {
             );
         }
     }
-    for (label, ledger) in [
-        ("Identity", "identity_migrations"),
-        ("Organization", "organization_migrations"),
-        ("Policy", "policy_migrations"),
+    for (label, ledger, latest, query) in [
+        (
+            "Identity",
+            "identity_migrations",
+            1,
+            "SELECT version FROM identity_migrations ORDER BY version",
+        ),
+        (
+            "Organization",
+            "organization_migrations",
+            1,
+            "SELECT version FROM organization_migrations ORDER BY version",
+        ),
+        ("Policy", "policy_migrations", 2, POLICY_MIGRATION_VERSIONS),
+        (
+            "Contract",
+            "contract_migrations",
+            1,
+            "SELECT version FROM contract_migrations ORDER BY version",
+        ),
     ] {
-        // Each IAM catalog applies exactly one foundation migration; a
-        // missing ledger table means "pending", any other database error
-        // must fail the status command.
-        let sql = format!("SELECT COALESCE(MAX(version), 0) FROM {ledger}");
-        // SQL-SAFE: 表名来自上方硬编码的 ledger 白名单数组，无外部输入进入 SQL 文本。
-        let applied = match sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(sql))
-            .fetch_one(&pool)
-            .await
-        {
-            Ok(version) => version,
-            Err(error) if is_missing_iam_ledger(&error, ledger) => 0,
-            Err(error) => return Err(error.into()),
-        };
+        let applied = sqlite_ledger_prefix(&pool, ledger, query, latest).await?;
         println!("\n{label} migrations:");
-        let state = if applied >= 1 { "applied" } else { "pending" };
-        println!("  [{state}] 1 {label} foundation");
+        for version in 1..=latest {
+            let state = if applied >= version {
+                "applied"
+            } else {
+                "pending"
+            };
+            println!("  [{state}] {version} {label}");
+        }
     }
     Ok(())
 }
 
-fn is_missing_iam_ledger(error: &sqlx::Error, ledger: &str) -> bool {
+const POLICY_MIGRATION_VERSIONS: &str = "SELECT version FROM policy_migrations ORDER BY version";
+
+async fn sqlite_ledger_prefix(
+    pool: &sqlx::SqlitePool,
+    ledger: &str,
+    query: &'static str,
+    latest: i64,
+) -> anyhow::Result<i64> {
+    let applied: Vec<i64> = match sqlx::query_scalar(query).fetch_all(pool).await {
+        Ok(versions) => versions,
+        Err(error) if is_missing_sqlite_ledger(&error, ledger) => return Ok(0),
+        Err(error) => return Err(error.into()),
+    };
+    let last = applied.last().copied().unwrap_or(0);
+    if last > latest {
+        anyhow::bail!("{ledger} is ahead of this binary");
+    }
+    if !(1..)
+        .zip(applied)
+        .all(|(expected, actual)| expected == actual)
+    {
+        anyhow::bail!("{ledger} does not contain a contiguous version prefix");
+    }
+    Ok(last)
+}
+
+fn is_missing_sqlite_ledger(error: &sqlx::Error, ledger: &str) -> bool {
     matches!(
         error,
         sqlx::Error::Database(database_error)
@@ -318,5 +357,46 @@ mod tests {
         assert!(!is_postgres_missing_migration_table(
             &sqlx::Error::Protocol("connection refused".to_string(),)
         ));
+    }
+
+    #[tokio::test]
+    async fn sqlite_policy_ledger_requires_a_known_version_prefix() -> anyhow::Result<()> {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await?;
+        let inspect =
+            || sqlite_ledger_prefix(&pool, "policy_migrations", POLICY_MIGRATION_VERSIONS, 2);
+        assert_eq!(inspect().await?, 0);
+        sqlx::query("CREATE TABLE policy_migrations (version INTEGER PRIMARY KEY)")
+            .execute(&pool)
+            .await?;
+        assert_eq!(inspect().await?, 0);
+
+        sqlx::query("INSERT INTO policy_migrations (version) VALUES (2)")
+            .execute(&pool)
+            .await?;
+        assert!(inspect()
+            .await
+            .is_err_and(|error| error.to_string().contains("contiguous version prefix")));
+        sqlx::query("INSERT INTO policy_migrations (version) VALUES (1)")
+            .execute(&pool)
+            .await?;
+        assert_eq!(inspect().await?, 2);
+        sqlx::query("DELETE FROM policy_migrations WHERE version = 2")
+            .execute(&pool)
+            .await?;
+        assert_eq!(inspect().await?, 1);
+        sqlx::query("INSERT INTO policy_migrations (version) VALUES (3)")
+            .execute(&pool)
+            .await?;
+        assert!(inspect()
+            .await
+            .is_err_and(|error| error.to_string().contains("ahead of this binary")));
+        sqlx::query("ALTER TABLE policy_migrations RENAME COLUMN version TO invalid_version")
+            .execute(&pool)
+            .await?;
+        assert!(inspect().await.is_err());
+        Ok(())
     }
 }

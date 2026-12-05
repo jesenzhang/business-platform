@@ -28,6 +28,7 @@ use uuid::Uuid;
 use identity::application::{
     ResolveAuthenticatedUserCommand, ResolveCallerError, TenantAccessChecker, TenantAccessReason,
 };
+use organization::domain::MAX_UNIT_DEPTH;
 use organization::ports::{OrganizationQueryPort, OrganizationStoreError};
 use policy::{
     application::{AuthorizationContext, ManagementCompatGrant},
@@ -269,11 +270,6 @@ impl SubjectStatusPort for IdentitySubjectStatusBridge {
     }
 }
 
-/// Maximum parent-chain depth for trusted subtree walks. The organization
-/// domain forbids cycles; the bound is defense in depth and fails closed
-/// (no grant) rather than erroring wide.
-const MAX_ORG_WALK_DEPTH: u32 = 64;
-
 /// Composition-root bridge implementing the policy `OrganizationScopePort`
 /// over the Organization context's query port. Scope resolution is the
 /// only scope expansion and reads only stored tree data.
@@ -330,7 +326,7 @@ impl OrganizationScopePort for OrganizationScopeBridge {
         }
         // Walk from the candidate to the root through trusted parent links.
         let mut current = candidate;
-        for _ in 0..MAX_ORG_WALK_DEPTH {
+        for _ in 0..MAX_UNIT_DEPTH {
             let Some(unit) = self.get_unit(tenant_id, current).await? else {
                 return Ok(false);
             };

@@ -452,6 +452,74 @@ impl Authorize {
             .decide(ctx, permission, resource, Utc::now(), false)
             .await
     }
+
+    /// Scope projection for an owner query that filters before pagination.
+    /// Organization subtree grants still require active endpoints and owner resolution.
+    pub async fn granted_scopes(
+        &self,
+        ctx: &AuthorizationContext,
+        permission: &str,
+        resource_kind: &str,
+    ) -> Result<Vec<ResourceScope>, PolicyApplicationError> {
+        let status = self
+            .engine
+            .subject
+            .subject_status(ctx.tenant_id, ctx.user_id)
+            .await?;
+        if status != SubjectStatus::Active {
+            return Ok(Vec::new());
+        }
+        let Ok(key) = PermissionKey::parse(permission) else {
+            return Ok(Vec::new());
+        };
+        if !self
+            .engine
+            .policy
+            .get_permission(&key)
+            .await?
+            .is_some_and(|entry| entry.is_active())
+        {
+            return Ok(Vec::new());
+        }
+        let bindings = self
+            .engine
+            .policy
+            .list_bindings_for_user(ctx.tenant_id, ctx.user_id)
+            .await?;
+        let now = Utc::now();
+        let mut granted = Vec::new();
+        for binding in bindings {
+            let probe = match binding.scope() {
+                ResourceScope::Tenant => ResourceTarget::default(),
+                ResourceScope::OrganizationUnit { org_unit_id, .. } => ResourceTarget {
+                    org_unit_id: Some(*org_unit_id),
+                    ..ResourceTarget::default()
+                },
+                ResourceScope::ResourceType { kind } if kind == resource_kind => ResourceTarget {
+                    kind: Some(kind.clone()),
+                    ..ResourceTarget::default()
+                },
+                ResourceScope::Resource { kind, resource_id } if kind == resource_kind => {
+                    ResourceTarget {
+                        kind: Some(kind.clone()),
+                        resource_id: Some(*resource_id),
+                        ..ResourceTarget::default()
+                    }
+                }
+                ResourceScope::ResourceType { .. } | ResourceScope::Resource { .. } => continue,
+            };
+            match self
+                .engine
+                .evaluate_binding(ctx, &key, Some(&probe), &binding, now)
+                .await
+            {
+                Candidate::Allowed(_) => granted.push(binding.scope().clone()),
+                Candidate::Denied { .. } => (),
+                Candidate::InternalFailure => return Err(PolicyApplicationError::Unavailable),
+            }
+        }
+        Ok(granted)
+    }
 }
 
 impl ExplainDecision {

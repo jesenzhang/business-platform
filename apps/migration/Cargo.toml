@@ -22,6 +22,7 @@ document-processing-sqlite = { path = "../../crates/document-processing-sqlite" 
 identity-sqlite = { workspace = true }
 organization-sqlite = { workspace = true }
 policy-sqlite = { workspace = true }
+contract-persistence = { workspace = true }
 
 [dev-dependencies]
 uuid = { workspace = true }

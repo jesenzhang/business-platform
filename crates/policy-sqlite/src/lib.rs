@@ -39,31 +39,51 @@ use policy::ports::{
 /// table, which would collide between this crate and the document catalogs
 /// sharing one local database, so policy keeps its own ledger table.
 pub async fn run_migrations(pool: &SqlitePool) -> Result<(), sqlx::Error> {
+    let migrations = [
+        (
+            1_i64,
+            include_str!("../migrations/001_policy_foundation.sql"),
+        ),
+        (
+            2_i64,
+            include_str!("../migrations/002_contract_permissions.sql"),
+        ),
+    ];
+    let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS policy_migrations (version INTEGER PRIMARY KEY, checksum BLOB NOT NULL, applied_at TEXT NOT NULL)",
-    )
-    .execute(pool)
-    .await?;
-    let applied =
-        sqlx::query_scalar::<_, i64>("SELECT COALESCE(MAX(version), 0) FROM policy_migrations")
-            .fetch_one(pool)
+    ).execute(&mut *transaction).await?;
+    let applied: Vec<(i64, Vec<u8>)> =
+        sqlx::query_as("SELECT version, checksum FROM policy_migrations ORDER BY version")
+            .fetch_all(&mut *transaction)
             .await?;
-    if applied < 1 {
-        let mut transaction = pool.begin().await?;
-        sqlx::raw_sql(include_str!("../migrations/001_policy_foundation.sql"))
-            .execute(&mut *transaction)
-            .await?;
+    if applied.len() > migrations.len()
+        || applied
+            .iter()
+            .zip(migrations)
+            .any(|((version, checksum), (expected, body))| {
+                *version != expected
+                    || !std::str::from_utf8(checksum).is_ok_and(|stored| {
+                        stored.replace("\r\n", "\n") == body.replace("\r\n", "\n")
+                    })
+            })
+    {
+        return Err(sqlx::Error::Protocol(
+            "Policy migration ledger differs from the compiled catalog".to_owned(),
+        ));
+    }
+    for (version, body) in migrations.into_iter().skip(applied.len()) {
+        sqlx::raw_sql(body).execute(&mut *transaction).await?;
         sqlx::query(
             "INSERT INTO policy_migrations (version, checksum, applied_at) VALUES (?1, ?2, ?3)",
         )
-        .bind(1_i64)
-        .bind(include_bytes!("../migrations/001_policy_foundation.sql").as_slice())
+        .bind(version)
+        .bind(body.as_bytes())
         .bind(Utc::now().to_rfc3339())
         .execute(&mut *transaction)
         .await?;
-        transaction.commit().await?;
     }
-    Ok(())
+    transaction.commit().await
 }
 
 /// `SQLite` policy store. One adapter serves both policy ports. Intended

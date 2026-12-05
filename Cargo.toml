@@ -20,6 +20,7 @@ members = [
     "crates/organization",
     "crates/customer",
     "crates/contract",
+    "crates/contract-persistence",
     "crates/project",
     "crates/approval",
     "crates/finance",
@@ -163,6 +164,7 @@ policy-sqlite = { path = "crates/policy-sqlite" }
 identity-authorization-contracts = { path = "crates/identity-authorization-contracts" }
 customer = { path = "crates/customer" }
 contract = { path = "crates/contract" }
+contract-persistence = { path = "crates/contract-persistence" }
 project = { path = "crates/project" }
 approval = { path = "crates/approval" }
 finance = { path = "crates/finance" }

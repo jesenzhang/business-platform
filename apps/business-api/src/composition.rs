@@ -57,6 +57,7 @@ type PersistenceAdapters = (
     Arc<dyn document_processing::ports::ProcessingExecutionUnitOfWork>,
     GovernanceServices,
     AccessAdapters,
+    contract_persistence::SqlContractStore,
 );
 
 /// Raw identity/policy/organization ports for the platform-authorization
@@ -110,6 +111,7 @@ pub async fn build_app(config: &BusinessApiConfig) -> anyhow::Result<axum::Route
         processing_execution,
         governance,
         access_adapters,
+        contract_store,
     ): PersistenceAdapters = match config.database.backend {
         DatabaseBackend::Postgres => {
             let pool = sqlx::postgres::PgPoolOptions::new()
@@ -189,6 +191,7 @@ pub async fn build_app(config: &BusinessApiConfig) -> anyhow::Result<axum::Route
                     audit_queries: audit_store,
                 },
                 access,
+                contract_persistence::SqlContractStore::postgres(pool),
             )
         }
         DatabaseBackend::Sqlite => {
@@ -203,6 +206,7 @@ pub async fn build_app(config: &BusinessApiConfig) -> anyhow::Result<axum::Route
             identity_sqlite::run_migrations(&pool).await?;
             organization_sqlite::run_migrations(&pool).await?;
             policy_sqlite::run_migrations(&pool).await?;
+            contract_persistence::run_sqlite_migrations(&pool).await?;
             let identity_store = Arc::new(identity_sqlite::SqliteIdentityStore::new(pool.clone()));
             let organization_store = Arc::new(organization_sqlite::SqliteOrganizationStore::new(
                 pool.clone(),
@@ -262,6 +266,7 @@ pub async fn build_app(config: &BusinessApiConfig) -> anyhow::Result<axum::Route
                     audit_queries: audit_store,
                 },
                 access,
+                contract_persistence::SqlContractStore::sqlite(pool),
             )
         }
     };
@@ -285,6 +290,13 @@ pub async fn build_app(config: &BusinessApiConfig) -> anyhow::Result<axum::Route
         )),
         compat_enabled: config.auth.management_permission_compat_enabled,
         oidc_issuer: config.auth.issuer_url.clone(),
+    };
+    let contract_services = crate::contract_policy::ContractServices {
+        store: contract_store,
+        policy: crate::contract_policy::ContractPolicy::new(
+            Arc::clone(&access_services.authorize),
+            Arc::clone(&access_adapters.org_query),
+        ),
     };
     tracing::info!(
         compat_enabled = access_services.compat_enabled,
@@ -499,5 +511,6 @@ pub async fn build_app(config: &BusinessApiConfig) -> anyhow::Result<axum::Route
     // /metrics endpoint renders from the installed handle.
     crate::metrics::install_metrics();
 
-    Ok(routes::create_router(state, auth_config, &config.server))
+    Ok(routes::create_router(state, auth_config, &config.server)
+        .layer(axum::Extension(contract_services)))
 }
