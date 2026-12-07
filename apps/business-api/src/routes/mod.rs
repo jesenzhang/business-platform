@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use axum::http::{HeaderValue, StatusCode};
 use axum::middleware;
+use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
 use tower_http::compression::CompressionLayer;
@@ -144,10 +145,48 @@ pub fn create_router(
             request_timeout,
         ))
         .layer(RequestBodyLimitLayer::new(body_limit))
+        .layer(middleware::from_fn(contract_body_limit_error))
         .layer(cors)
         .layer(TraceLayer::new_for_http())
         .layer(SetRequestIdLayer::x_request_id(MakeRequestUuid))
         .with_state(state)
+}
+
+async fn contract_body_limit_error(
+    req: axum::extract::Request,
+    next: middleware::Next,
+) -> Response {
+    let path = req.uri().path();
+    if path != "/api/v1/contracts" && !path.starts_with("/api/v1/contracts/") {
+        return next.run(req).await;
+    }
+    let request_id = req
+        .headers()
+        .get("x-request-id")
+        .and_then(|id| id.to_str().ok())
+        .and_then(|id| uuid::Uuid::parse_str(id).ok())
+        .unwrap_or_else(uuid::Uuid::now_v7)
+        .to_string();
+    let response = next.run(req).await;
+    if response.status() != StatusCode::PAYLOAD_TOO_LARGE
+        || response
+            .headers()
+            .get(axum::http::header::CONTENT_TYPE)
+            .is_some_and(|value| value == "application/json")
+    {
+        return response;
+    }
+    (
+        StatusCode::PAYLOAD_TOO_LARGE,
+        axum::Json(crate::api_error::ErrorBody {
+            code: "CONTRACT_VALIDATION_FAILED".to_owned(),
+            message: "request body exceeds the upload limit".to_owned(),
+            trace_id: Some(request_id.clone()),
+            request_id,
+            details: None,
+        }),
+    )
+        .into_response()
 }
 
 /// 根据配置构建 CORS 层。

@@ -220,6 +220,12 @@ async fn run_contract(
         .latest_contract_run(source.tenant_id, source.document_id, Uuid::now_v7())
         .await?
         .is_none());
+    for job_id in [generic.id(), first.id(), next.id()] {
+        let cancelled = store
+            .cancel_processing(source.tenant_id, job_id, source.operator, Utc::now())
+            .await?;
+        assert_eq!(cancelled.status(), ProcessingJobStatus::Cancelled);
+    }
     Ok(())
 }
 

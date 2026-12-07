@@ -7,7 +7,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use futures_util::StreamExt;
 use sha2::{Digest, Sha256};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use tokio_util::io::ReaderStream;
 use uuid::Uuid;
 
@@ -40,8 +40,12 @@ fn multipart_error(
     error: &axum::extract::multipart::MultipartError,
     headers: &HeaderMap,
 ) -> ApiError {
+    use std::error::Error as _;
+    let limited_stream =
+        std::iter::successors(error.source(), |cause| std::error::Error::source(*cause))
+            .any(<dyn std::error::Error>::is::<http_body_util::LengthLimitError>);
     let mut response = ApiError::validation("malformed multipart upload");
-    if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
+    if error.status() == StatusCode::PAYLOAD_TOO_LARGE || limited_stream {
         response.status_override = Some(StatusCode::PAYLOAD_TOO_LARGE);
     }
     trace(response, headers)
@@ -83,16 +87,8 @@ fn storage_error(_: StorageError) -> ApiError {
     })
 }
 
-struct StagingPath(std::path::PathBuf);
-
-impl Drop for StagingPath {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
-
 pub(super) struct StagedUpload {
-    path: StagingPath,
+    file: tokio::fs::File,
     pub filename: String,
     pub content_type: String,
     pub sha256: [u8; 32],
@@ -101,7 +97,7 @@ pub(super) struct StagedUpload {
 
 impl StagedUpload {
     pub async fn stream(&self) -> Result<object_storage::ObjectStream, ApiError> {
-        let input = tokio::fs::File::open(&self.path.0).await.map_err(|_| {
+        let input = self.file.try_clone().await.map_err(|_| {
             ApiError::from(shared_kernel::error::AppError::Internal(
                 "upload staging failed".to_string(),
             ))
@@ -119,15 +115,18 @@ pub(super) async fn stage_upload(
 ) -> Result<StagedUpload, ApiError> {
     let mut filename = None;
     let mut content_type = None;
-    let path = StagingPath(std::env::temp_dir().join(format!("bp-upload-{}.tmp", Uuid::now_v7())));
-    let mut file = tokio::fs::File::create(&path.0).await.map_err(|_| {
+    let staging_error = |_| {
         trace(
             ApiError::from(shared_kernel::error::AppError::Internal(
                 "upload staging failed".to_string(),
             )),
             headers,
         )
-    })?;
+    };
+    // The operating system releases this anonymous file with the last handle,
+    // including when the upload process stops before initialization completes.
+    let staging_file = tempfile::tempfile().map_err(staging_error)?;
+    let mut file = tokio::fs::File::from_std(staging_file);
     let mut size = 0_u64;
     let mut content_hasher = Sha256::new();
     let mut found_file = false;
@@ -184,7 +183,7 @@ pub(super) async fn stage_upload(
             headers,
         )
     })?;
-    drop(file);
+    file.rewind().await.map_err(staging_error)?;
 
     let filename = filename
         .filter(|value| !value.trim().is_empty() && value.len() <= 500)
@@ -197,7 +196,7 @@ pub(super) async fn stage_upload(
     }
 
     Ok(StagedUpload {
-        path,
+        file,
         filename,
         content_type,
         size,

@@ -6,7 +6,7 @@ use contract::{
         Action, ActionKind, Approval, ApprovalInput, Authority, Commit, ConfirmInput,
         ContractService, ContractStore, Effect, Error, Event, EventKind, LinkInput, ListFilter,
         Operation, Page, ReadScope, ReplayAccess, RequestIdentity, Response, Target,
-        VerifiedAction, VerifiedCandidate, WriteKey,
+        VerifiedAction, VerifiedCandidate, VersionOrigin, WriteKey,
     },
     domain::{
         AcceptedReview, CandidatePatch, CandidateProvenance, CandidateRef, CandidateValue,
@@ -352,6 +352,16 @@ async fn require_database_deadline(
         key: "expired-at-database".to_owned(),
         fingerprint: [2; 32],
     };
+    let event = Event {
+        id: Uuid::now_v7(),
+        target,
+        aggregate_version: contract.aggregate_version(),
+        version_no: contract.current().number(),
+        kind: EventKind::VersionCreated {
+            source_kind: VersionOrigin::Candidate,
+        },
+    };
+    let event_id = event.id;
     let command = Commit {
         request,
         key: key.clone(),
@@ -374,7 +384,7 @@ async fn require_database_deadline(
             valid_until: Utc::now() - Duration::milliseconds(1),
             applied_candidate: Some(candidate),
         })),
-        events: Vec::new(),
+        events: vec![event],
         expires_at: Utc::now() + Duration::hours(24),
     };
     let result = if let Some(pool) = postgres {
@@ -395,6 +405,21 @@ async fn require_database_deadline(
     assert!(!saved.consumed);
     assert!(store.replay(&key, Utc::now()).await?.is_none());
     assert!(!store.candidate_applied(target, candidate).await?);
+    let unchanged = store
+        .get(target.tenant_id, target.contract_id)
+        .await?
+        .ok_or(Error::Unavailable)?;
+    assert_eq!(unchanged.aggregate_version(), input.expected_version);
+    if let Some(pool) = postgres {
+        let produced = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM outbox_events WHERE event_id=$1)",
+        )
+        .bind(event_id)
+        .fetch_one(pool)
+        .await
+        .map_err(|_| Error::Unavailable)?;
+        assert!(!produced);
+    }
     Ok(())
 }
 
@@ -411,15 +436,94 @@ async fn confirm_after_aggregate_lock_wait(
     let Effect::Confirm(approval) = &mut command.effect else {
         return Err(Error::Unavailable);
     };
-    approval.valid_until = Utc::now() + Duration::seconds(1);
+    approval.valid_until = load_expiring_policy_grant(pool, command.request, target).await?;
+    let past_expiry = (approval.valid_until - Utc::now())
+        .to_std()
+        .map_err(|_| Error::ConfirmationExpired)?
+        + std::time::Duration::from_millis(100);
     let mut confirmation = std::pin::pin!(store.commit(command));
-    assert!(
-        tokio::time::timeout(std::time::Duration::from_millis(1_100), &mut confirmation)
-            .await
-            .is_err()
-    );
+    assert!(tokio::time::timeout(past_expiry, &mut confirmation)
+        .await
+        .is_err());
     blocker.commit().await.map_err(|_| Error::Unavailable)?;
     confirmation.await
+}
+
+async fn load_expiring_policy_grant(
+    pool: &sqlx::PgPool,
+    request: RequestIdentity,
+    target: Target,
+) -> Result<chrono::DateTime<Utc>, Error> {
+    use policy::{
+        domain::ResourceScope,
+        ports::{
+            BindRoleCommit, CreateRoleCommit, MutationActorKind, MutationContext,
+            SetRolePermissionsCommit,
+        },
+    };
+    use std::sync::Arc;
+    let policy = Arc::new(policy_postgres::PostgresPolicyStore::new(pool.clone()));
+    let command = policy.command_port();
+    let audit = || MutationContext {
+        actor_id: request.principal_id.to_string(),
+        actor_kind: MutationActorKind::User,
+        operation_id: Uuid::now_v7(),
+        trace_id: None,
+        reason: None,
+    };
+    let role = command
+        .create_role(CreateRoleCommit {
+            tenant_id: target.tenant_id,
+            role_id: None,
+            stable_key: "test-live-deadline".to_owned(),
+            display_name: "Expiring test role".to_owned(),
+            audit: audit(),
+            idempotency_key: None,
+            now: Utc::now(),
+        })
+        .await
+        .map_err(|_| Error::Unavailable)?
+        .role;
+    command
+        .set_role_permissions(SetRolePermissionsCommit {
+            tenant_id: target.tenant_id,
+            role_id: role.role_id(),
+            permission_keys: vec!["contract.update".to_owned()],
+            expected_version: role.version().value(),
+            audit: audit(),
+            idempotency_key: None,
+            now: Utc::now(),
+        })
+        .await
+        .map_err(|_| Error::Unavailable)?;
+    let now = Utc::now();
+    let persisted = command
+        .bind_role(BindRoleCommit {
+            tenant_id: target.tenant_id,
+            binding_id: None,
+            user_id: request.principal_id,
+            role_id: role.role_id(),
+            scope: ResourceScope::Resource {
+                kind: "contract".to_owned(),
+                resource_id: target.contract_id,
+            },
+            effective_at: now,
+            expires_at: Some(now + Duration::seconds(3)),
+            audit: audit(),
+            idempotency_key: None,
+            now,
+        })
+        .await
+        .map_err(|_| Error::Unavailable)?
+        .binding;
+    let grant = policy
+        .query_port()
+        .get_binding(target.tenant_id, persisted.binding_id())
+        .await
+        .map_err(|_| Error::Unavailable)?
+        .ok_or(Error::Unavailable)?;
+    assert!(grant.is_active());
+    grant.expires_at().ok_or(Error::Unavailable)
 }
 
 async fn check_committed_state(store: &SqlContractStore, fixture: &Fixture) -> Result<(), Error> {

@@ -111,7 +111,7 @@ async fn postgres_http_enforces_managed_source_visibility() {
 }
 
 #[tokio::test]
-#[ignore = "requires the real business-worker binary via PLAN0017_TEST_BUSINESS_WORKER_BIN"]
+#[ignore = "requires the real business-worker, business-cli and agent-adapter binaries via the PLAN0017_TEST environment"]
 async fn real_inline_worker_review_apply_and_sign() {
     exercise_contract_http(sqlite_app(Some(ROOT)).await, true).await;
 }
@@ -158,6 +158,7 @@ async fn exercise_contract_http(app: TestApp, with_worker: bool) {
     let organization = uuid(data(&unit), "unit_id");
     let contract = create_contract(&app, organization, "contract-one").await;
     let other_contract = create_contract(&app, organization, "contract-two").await;
+    check_upload_limits(&app, contract).await;
     let scans = "/api/v1/admin/integrity/scans";
     let (status, denied) = post_as(
         &app,
@@ -379,10 +380,137 @@ async fn exercise_contract_http(app: TestApp, with_worker: bool) {
             "fixture-other-editor",
         )
         .await;
+        verify_legacy_clients(&app, document).await;
         let _worker = InlineWorker::start(&app);
         recover_interrupted_upload(&app, contract, document, revision).await;
         approve_and_sign(&app, contract, document, job, &editor).await;
         verify_other_frozen_fixtures(&app, organization).await;
+    } else {
+        let (status, cancelled) = post_as(
+            &app,
+            &format!("/api/v1/processing-jobs/{job}/cancel"),
+            ROOT,
+            json!({}),
+            "close-fixture-job",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{cancelled}");
+        assert_eq!(data(&cancelled)["status"], "cancelled");
+    }
+}
+
+async fn check_upload_limits(app: &TestApp, contract: Uuid) {
+    let api = format!("/api/v1/contracts/{contract}/documents/upload");
+    let bearer = format!("Bearer {}", token(ROOT, app.tenant, None));
+    let prefix = bytes::Bytes::from_static(b"--limit-check\r\nContent-Disposition: form-data; name=\"file\"; filename=\"large.txt\"\r\nContent-Type: text/plain\r\n\r\n");
+    let large_chunk = bytes::Bytes::from(vec![b'a'; 1024 * 1024]);
+    let stream = futures_util::stream::iter([Ok::<_, std::io::Error>(prefix), Ok(large_chunk)]);
+    let streamed = Request::post(&api)
+        .body(Body::from_stream(stream))
+        .expect("stream request");
+    let declared = Request::post(&api)
+        .header(header::CONTENT_LENGTH, "1048577")
+        .body(Body::empty())
+        .expect("known oversized request");
+    for mut request in [streamed, declared] {
+        let headers = request.headers_mut();
+        headers.insert(header::AUTHORIZATION, bearer.parse().expect("auth header"));
+        headers.insert(
+            header::CONTENT_TYPE,
+            "multipart/form-data; boundary=limit-check"
+                .parse()
+                .expect("content header"),
+        );
+        headers.insert(
+            "Idempotency-Key",
+            "oversized-upload".parse().expect("fixture key"),
+        );
+        let (status, rejected) = call(app.router.clone(), request).await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{rejected}");
+        assert_eq!(rejected["code"], "CONTRACT_VALIDATION_FAILED");
+        let _ = uuid(&rejected, "request_id");
+    }
+}
+
+async fn verify_legacy_clients(app: &TestApp, document: Uuid) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("fixture HTTP listener");
+    let base_url = format!(
+        "http://{}",
+        listener.local_addr().expect("fixture HTTP address")
+    );
+    let router = app.router.clone();
+    let api_server = tokio::spawn(async move { axum::serve(listener, router).await });
+    let cli =
+        std::env::var_os("PLAN0017_TEST_BUSINESS_CLI_BIN").expect("path to real business-cli");
+    let document_id = document.to_string();
+    for (actor, permitted) in [(ROOT, true), (READER, false)] {
+        let bearer = token(actor, app.tenant, None);
+        let result = tokio::process::Command::new(&cli)
+            .args(["--json", "documents", "get", &document_id])
+            .env("BUSINESS_API_URL", &base_url)
+            .env("BUSINESS_API_TOKEN", &bearer)
+            .kill_on_drop(true)
+            .output()
+            .await
+            .expect("run real CLI");
+        assert_eq!(result.status.success(), permitted);
+        if permitted {
+            let response: Value = serde_json::from_slice(&result.stdout).expect("CLI document DTO");
+            assert_eq!(uuid(&response, "id"), document);
+        } else {
+            assert!(!String::from_utf8_lossy(&result.stdout).contains(&document_id));
+        }
+        verify_mcp_document(&base_url, &bearer, document, permitted).await;
+    }
+    api_server.abort();
+}
+
+async fn verify_mcp_document(api: &str, bearer: &str, document: Uuid, permitted: bool) {
+    const TEST_TOKEN: &str = "fixture-only-adapter-token";
+    let binary =
+        std::env::var_os("PLAN0017_TEST_AGENT_ADAPTER_BIN").expect("path to real agent-adapter");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("MCP fixture port");
+    let port = listener.local_addr().expect("MCP fixture address").port();
+    drop(listener);
+    let _adapter = InlineWorker(
+        std::process::Command::new(binary)
+            .env("AGENT_ADAPTER__ENV", "development")
+            .env("AGENT_ADAPTER__SERVER__HOST", "127.0.0.1")
+            .env("AGENT_ADAPTER__SERVER__PORT", port.to_string())
+            .env("AGENT_ADAPTER__BUSINESS_API__BASE_URL", api)
+            .env("AGENT_ADAPTER__BUSINESS_API__BEARER_TOKEN", bearer)
+            .env("AGENT_ADAPTER__AUTH__BEARER_TOKEN", TEST_TOKEN)
+            .spawn()
+            .expect("launch actual MCP adapter"),
+    );
+    let url = format!("http://127.0.0.1:{port}");
+    let client = reqwest::Client::new();
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            if client
+                .get(format!("{url}/health/live"))
+                .send()
+                .await
+                .is_ok_and(|result| result.status().is_success())
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("MCP server ready");
+    let result: Value = client.post(format!("{url}/mcp")).bearer_auth(TEST_TOKEN)
+        .json(&json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"document.get","arguments":{"id":document}}}))
+        .send().await.expect("real MCP request").json().await.expect("MCP response");
+    if permitted {
+        assert!(result["error"].is_null(), "{result}");
+        assert_eq!(uuid(&result["result"]["structuredContent"], "id"), document);
+    } else {
+        assert_eq!(result["error"]["code"], -32003, "{result}");
+        assert!(!result.to_string().contains(&document.to_string()));
     }
 }
 
@@ -653,6 +781,9 @@ async fn approve_and_sign(
     let (status, repeated) = post_as(app, &confirm_uri, ROOT, confirmation, "confirm-apply").await;
     assert_eq!(status, StatusCode::OK, "{repeated}");
     assert_eq!(data(&applied), data(&repeated));
+    let (status, locked) = get_as(app, &preview_uri, ROOT).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{locked}");
+    assert_eq!(locked["code"], "CONFIRMATION_CONSUMED");
 
     let (status, prepared) = post_as(
         app,

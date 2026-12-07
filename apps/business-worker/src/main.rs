@@ -457,7 +457,12 @@ async fn reconcile_managed_upload(
         ContentRevision::new(1)?,
     )?;
     let key = ObjectKey::new(object.as_storage_key())?;
-    match tokio::time::timeout(Duration::from_secs(5), storage.delete(&key)).await? {
+    match tokio::time::timeout(
+        Duration::from_secs(5),
+        storage.delete_uncommitted_upload(&key),
+    )
+    .await?
+    {
         Ok(()) | Err(StorageError::NotFound(_)) => cleanup.complete_expired_upload(attempt).await?,
         Err(error) => return Err(error.into()),
     }

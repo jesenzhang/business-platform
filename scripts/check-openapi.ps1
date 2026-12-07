@@ -74,6 +74,11 @@ $confirmFields = @($document.components.schemas.ContractConfirm.required | Sort-
 if (($confirmFields -join ",") -ne "confirmation_nonce,expected_version,preview_digest") {
     throw "Contract confirmation schema changed"
 }
+if ($null -eq $document.paths.'/api/v1/contracts'.get.responses.'422' -or
+    $null -eq $document.paths.'/api/v1/contracts/{contractId}/candidate-applications/{preparationId}'.get.responses.'409' -or
+    $null -eq $document.paths.'/api/v1/contracts/{contractId}/signatures/{preparationId}'.get.responses.'409') {
+    throw "Contract list validation and preparation conflicts must be documented"
+}
 $contractEvent = $document.components.schemas.ContractEventV1
 $eventKinds = @(
     "contract.created.v1",

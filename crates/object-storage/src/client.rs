@@ -51,6 +51,12 @@ pub trait ObjectStorageClient: Send + Sync {
 
     async fn delete(&self, key: &ObjectKey) -> Result<(), StorageError>;
 
+    /// Reclaim an expired Document reservation and any local temporary files
+    /// associated with that exact object identity.
+    async fn delete_uncommitted_upload(&self, key: &ObjectKey) -> Result<(), StorageError> {
+        self.delete(key).await
+    }
+
     async fn exists(&self, key: &ObjectKey) -> Result<bool, StorageError>;
 
     async fn presign(&self, key: &ObjectKey, expires_secs: u64) -> Result<String, StorageError>;
@@ -464,6 +470,55 @@ impl ObjectStorageClient for LocalStorageClient {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(StorageError::Io(error.to_string())),
         }
+    }
+
+    async fn delete_uncommitted_upload(&self, key: &ObjectKey) -> Result<(), StorageError> {
+        let path = self.object_path(key);
+        let parent = path
+            .parent()
+            .filter(|_| path.file_name().is_some_and(|name| name == "source"))
+            .ok_or_else(|| {
+                StorageError::Config("managed upload cleanup requires a source object".to_owned())
+            })?;
+        let parent = match tokio::fs::canonicalize(parent).await {
+            Ok(parent) => parent,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(StorageError::Io(error.to_string())),
+        };
+        self.verify_under_root(&parent)?;
+        self.delete(key).await?;
+        let mut entries = tokio::fs::read_dir(parent)
+            .await
+            .map_err(|error| StorageError::Io(error.to_string()))?;
+        while let Some(entry) = entries
+            .next_entry()
+            .await
+            .map_err(|error| StorageError::Io(error.to_string()))?
+        {
+            let name = entry.file_name();
+            let upload = name
+                .to_str()
+                .and_then(|name| name.strip_prefix(".source."))
+                .and_then(|name| name.strip_suffix(".tmp"));
+            if upload
+                .and_then(|id| uuid::Uuid::parse_str(id).ok())
+                .is_none_or(|id| id.get_version_num() != 7)
+            {
+                continue;
+            }
+            let kind = entry
+                .file_type()
+                .await
+                .map_err(|error| StorageError::Io(error.to_string()))?;
+            if kind.is_file() {
+                match tokio::fs::remove_file(entry.path()).await {
+                    Ok(()) => (),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+                    Err(error) => return Err(StorageError::Io(error.to_string())),
+                }
+            }
+        }
+        Ok(())
     }
 
     async fn exists(&self, key: &ObjectKey) -> Result<bool, StorageError> {

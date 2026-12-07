@@ -403,6 +403,11 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
+    use document::{
+        application::{CreateDocumentCommand, CreateDocumentMetadata},
+        domain::DocumentRepository,
+        ports::CreateDocumentUnitOfWork,
+    };
     use policy::{
         domain::ResourceScope,
         ports::{
@@ -521,6 +526,95 @@ mod tests {
         Ok(())
     }
 
+    async fn document_interleavings(
+        store: Arc<impl CreateDocumentUnitOfWork + DocumentRepository + 'static>,
+        query: &dyn ManagedDocumentQuery,
+    ) -> anyhow::Result<()> {
+        for when in [
+            RevokeDuring::BeforeDecision,
+            RevokeDuring::BeforeTailRead,
+            RevokeDuring::AfterTailRead,
+        ] {
+            let tenant = Uuid::now_v7();
+            let contract = Uuid::now_v7();
+            let document = Uuid::now_v7();
+            let revision = Uuid::now_v7();
+            let create = CreateDocumentMetadata::new(store.clone());
+            let initial = CreateDocumentCommand {
+                tenant_id: tenant,
+                user_id: Uuid::now_v7(),
+                original_filename: "authority-fixture.txt".to_owned(),
+                content_type: "text/plain".to_owned(),
+                object_key: "source".to_owned(),
+                size_bytes: Some(12),
+                sha256: Some(hex::encode([4; 32])),
+                revision_id: Some(revision),
+                idempotency_key: "snapshot-source".to_owned(),
+            };
+            create
+                .reserve_managed(document, contract, initial.clone())
+                .await?;
+            create.execute_managed(document, contract, initial).await?;
+            let load_revision = || async {
+                query
+                    .revision(tenant, contract, document, revision)
+                    .await
+                    .map_err(|_| Error::Unavailable)?
+                    .ok_or(Error::NotFound)
+            };
+            let advance = || async {
+                let mut current = store
+                    .load(tenant, document)
+                    .await
+                    .map_err(|_| Error::Unavailable)?
+                    .ok_or(Error::NotFound)?;
+                let expected = current.aggregate_version();
+                let next = current
+                    .replace_content_revision_with_sha256(
+                        "source".to_owned(),
+                        None,
+                        Some(hex::encode([5; 32])),
+                    )
+                    .map_err(|_| Error::Unavailable)?;
+                store
+                    .save(&current, Some(&next), expected)
+                    .await
+                    .map_err(|_| Error::Unavailable)
+            };
+            let reads = AtomicUsize::new(0);
+            let versions = || async {
+                let index = reads.fetch_add(1, Ordering::Relaxed);
+                if index == 1 && matches!(when, RevokeDuring::BeforeTailRead) {
+                    advance().await?;
+                }
+                let version = load_revision().await?.document_version;
+                if (index == 0 && matches!(when, RevokeDuring::BeforeDecision))
+                    || (index == 1 && matches!(when, RevokeDuring::AfterTailRead))
+                {
+                    advance().await?;
+                }
+                Ok(version)
+            };
+            let decision = async {
+                let proof = load_revision().await?;
+                if !proof.is_current {
+                    return Err(Error::Domain(ContractError::ContentRevisionMismatch));
+                }
+                Ok(proof.document_version)
+            };
+            let result = collect_authority(versions, decision).await;
+            assert_eq!(reads.load(Ordering::Relaxed), 2);
+            assert!(!load_revision().await?.is_current);
+            match when {
+                RevokeDuring::BeforeDecision | RevokeDuring::BeforeTailRead => {
+                    assert_eq!(result, Err(Error::AuthorityChanged));
+                }
+                RevokeDuring::AfterTailRead => assert_eq!(result?.0, 1),
+            }
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn authority_snapshot_real_sqlite() -> anyhow::Result<()> {
         let pool = sqlx::sqlite::SqlitePoolOptions::new()
@@ -530,8 +624,15 @@ mod tests {
         document_sqlite::MIGRATOR.run(&pool).await?;
         document_processing_sqlite::run_migrations(&pool).await?;
         policy_sqlite::run_migrations(&pool).await?;
-        let store = Arc::new(policy_sqlite::SqlitePolicyStore::new(pool));
-        revoke_interleavings(store.command_port().as_ref(), store.query_port().as_ref()).await
+        let store = Arc::new(policy_sqlite::SqlitePolicyStore::new(pool.clone()));
+        revoke_interleavings(store.command_port().as_ref(), store.query_port().as_ref()).await?;
+        document_interleavings(
+            Arc::new(
+                document_sqlite::SqliteCreateDocumentUnitOfWork::with_unified_audit(pool.clone()),
+            ),
+            &document_sqlite::SqliteDocumentDetailQuery::new(pool),
+        )
+        .await
     }
 
     #[tokio::test]
@@ -539,8 +640,15 @@ mod tests {
     async fn authority_snapshot_real_postgres() -> anyhow::Result<()> {
         let pool = sqlx::PgPool::connect(&std::env::var("DATABASE_URL")?).await?;
         runtime_migration::MIGRATOR.run(&pool).await?;
-        let store = Arc::new(policy_postgres::PostgresPolicyStore::new(pool));
-        revoke_interleavings(store.command_port().as_ref(), store.query_port().as_ref()).await
+        let store = Arc::new(policy_postgres::PostgresPolicyStore::new(pool.clone()));
+        revoke_interleavings(store.command_port().as_ref(), store.query_port().as_ref()).await?;
+        document_interleavings(
+            Arc::new(document_postgres::PostgresCreateDocumentUnitOfWork::new(
+                pool.clone(),
+            )),
+            &document_postgres::PostgresDocumentDetailQuery::new(pool),
+        )
+        .await
     }
 }
 
