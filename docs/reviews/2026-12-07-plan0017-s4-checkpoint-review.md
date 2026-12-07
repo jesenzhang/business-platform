@@ -21,3 +21,7 @@
 [固定提交 CI 47758943816](https://github.com/jesenzhang/business-platform/actions/runs/47758943816) 九项通过，真实基础设施作业失败。PLAN-0008 证据用例在准备重试时收到 `LeaseLost`。处理存储的全队列领用会看到前序 S4 夹具留下的待处理 Job。修复让 S4 夹具通过原有取消端口正常结束自己创建的 Job，并断言实际终态。原测试保留，关闭条件为在同一 CI 顺序下重新运行全基础设施作业。 [失败作业](https://github.com/jesenzhang/business-platform/actions/runs/47758943816/job/146428646952)
 
 第二轮本地修复验证通过。真实进程写入中止后回收 LocalStorage 的临时文件，并保留已提交修订和无关文件。受管 HTTP 同时验证声明长度与流式超限的 413、已消费准备单的 Preview 409、六个冻结样本，以及真实 CLI 和 MCP 对同一份文档的允许与拒绝。SQLite 和真实 PostgreSQL 分别验证过 Policy 撤权与 Document 修订推进的三个时序窗口。真实 PostgreSQL 还验证了持久化角色到期后的确认拒绝，版本、凭据、幂等或 Outbox 均无正式变更。全仓编译、严格 Clippy 与 OpenAPI 检查通过。阶段验收仍取决于修复候选的完整 CI 和固定提交独立复审。
+
+## `6d65a97` 阶段验收
+
+固定提交 `6d65a9783f1c022fbc851fcaa35313aeef5ff9e8`，树 `c05da8e79941aeb1612a776ce2ac374f8effd9c1`。独立规格复审与独立规范复审均为 **PASS**。修复后的测试运行顺序通过，真实基础设施作业和其他九项 CI 均成功。S4 通过，S5 前端门禁开放。 [固定提交 CI](https://github.com/jesenzhang/business-platform/actions/runs/47762491217)
