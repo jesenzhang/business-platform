@@ -12,6 +12,7 @@ import { mockConsoleApi } from './fixtures/console'
 
 const routes = [
   ['/', 'Overview'],
+  ['/contracts', 'Contracts'],
   ['/documents', 'Documents'],
   ['/processing', 'Processing'],
   ['/findings', 'Integrity'],
