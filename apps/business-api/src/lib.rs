@@ -11,6 +11,7 @@ pub mod auth;
 pub mod bootstrap;
 pub mod composition;
 pub mod config;
+pub mod contract_authority;
 pub mod contract_policy;
 pub mod metrics;
 pub mod oidc;

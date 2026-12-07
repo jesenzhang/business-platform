@@ -1,5 +1,6 @@
 use async_trait::async_trait;
 use thiserror::Error;
+use uuid::Uuid;
 
 use crate::domain::DocumentMetadata;
 
@@ -38,4 +39,41 @@ pub trait CreateDocumentUnitOfWork: Send + Sync {
         &self,
         command: PersistNewDocument,
     ) -> Result<CreateDocumentResult, ApplicationPortError>;
+
+    async fn reserve_managed(
+        &self,
+        _command: PersistNewDocument,
+    ) -> Result<(), ApplicationPortError> {
+        Err(ApplicationPortError::Unavailable)
+    }
+
+    async fn replay_managed(
+        &self,
+        _command: PersistNewDocument,
+    ) -> Result<Option<CreateDocumentResult>, ApplicationPortError> {
+        Err(ApplicationPortError::Unavailable)
+    }
+}
+
+/// An expired attempt owns no revision. Its identifiers reconstruct the only
+/// object key a cleanup worker may remove.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExpiredManagedUpload {
+    pub tenant_id: Uuid,
+    pub document_id: Uuid,
+    pub revision_id: Uuid,
+}
+
+#[async_trait]
+pub trait ManagedUploadCleanupPort: Send + Sync {
+    /// Claim one expired attempt with a database-clock retry delay.
+    async fn claim_expired_upload(
+        &self,
+    ) -> Result<Option<ExpiredManagedUpload>, ApplicationPortError>;
+
+    /// Record an idempotent object deletion. A failure keeps cleanup retryable.
+    async fn complete_expired_upload(
+        &self,
+        attempt: ExpiredManagedUpload,
+    ) -> Result<(), ApplicationPortError>;
 }

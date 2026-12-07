@@ -184,6 +184,47 @@ impl<S: ContractStore, A: Authority> ContractService<S, A> {
         })
     }
 
+    /// Authorize the target of a Document Management upload.
+    pub async fn document_upload_target(
+        &self,
+        request: &RequestIdentity,
+        id: Uuid,
+    ) -> Result<(Target, crate::domain::ContractStatus), Error> {
+        let contract = self.load(request, id, Operation::Update).await?;
+        Ok((Target::from(&contract), contract.status()))
+    }
+
+    /// Authorize an exact revision for content preview.
+    pub async fn preview_document(
+        &self,
+        request: &RequestIdentity,
+        contract_id: Uuid,
+        document_id: Uuid,
+        revision_id: Uuid,
+    ) -> Result<Target, Error> {
+        let contract = self.load(request, contract_id, Operation::Read).await?;
+        let target = Target::from(&contract);
+        self.authority
+            .authorize(
+                request,
+                Operation::Read,
+                ReplayAccess::Document {
+                    target,
+                    document_id,
+                    revision_id,
+                },
+            )
+            .await?;
+        if !self
+            .store
+            .retains_source(target, document_id, revision_id)
+            .await?
+        {
+            return Err(Error::NotFound);
+        }
+        Ok(target)
+    }
+
     pub async fn history(
         &self,
         request: &RequestIdentity,
@@ -235,8 +276,6 @@ impl<S: ContractStore, A: Authority> ContractService<S, A> {
                 RejectionContext {
                     expected_version: input.expected_version,
                     version_no: contract.current().number(),
-                    revision_id: Some(input.revision_id),
-                    content_revision: Some(input.content_revision),
                     ..RejectionContext::default()
                 },
             ));
@@ -253,6 +292,11 @@ impl<S: ContractStore, A: Authority> ContractService<S, A> {
                 || source.content_revision() != input.content_revision
             {
                 return Err(ContractError::ContentRevisionMismatch.into());
+            }
+            if let Some((_, context)) = rejection.as_mut() {
+                context.document_id = Some(source.document_id().get());
+                context.revision_id = Some(source.revision_id().get());
+                context.content_revision = Some(source.content_revision());
             }
             contract.link(input.expected_version, source)?;
             let result = Response::for_contract(&contract);
@@ -534,6 +578,7 @@ impl RejectionContext {
         Self {
             expected_version,
             version_no: contract.current().number(),
+            document_id: source.map(|source| source.document_id().get()),
             revision_id: source.map(|source| source.revision_id().get()),
             content_revision: source.map(crate::domain::DocumentRevisionRef::content_revision),
             ..Self::default()

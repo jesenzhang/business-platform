@@ -12,14 +12,16 @@ use std::time::Duration;
 use bytes::Bytes;
 use chrono::Utc;
 use config::{AiMode, BusinessWorkerConfig, WorkerDatabaseBackend};
-use document::domain::DocumentRepository;
+use document::domain::{ContentRevision, DocumentContentReference, DocumentRepository};
+use document::ports::ManagedUploadCleanupPort;
+use document::query::{DocumentStatusView, ManagedDocumentQuery};
 use document_processing::ports::{
     ClassifiedProcessingFailure, ExecutionFence, ProcessingExecutionUnitOfWork,
     ProcessingFailureDisposition, ProcessingJobQuery, StepCheckpoint, TextArtifactReference,
 };
 use document_processing::{
     extract_text_artifact, DeterministicLocalExtractor, DocumentFieldExtractor, ExtractionError,
-    ExtractionRequest, ProcessingSource,
+    ExtractionRequest, ProcessingJob, ProcessingSource, TextArtifact,
 };
 use object_storage::{LocalStorageClient, ObjectKey, ObjectStorageClient, S3Client, StorageError};
 use tokio::sync::oneshot;
@@ -34,6 +36,7 @@ struct WorkerServices {
 
 struct StorageSource {
     documents: Arc<dyn DocumentRepository>,
+    managed: Arc<dyn ManagedDocumentQuery>,
     storage: Arc<dyn ObjectStorageClient>,
 }
 
@@ -70,6 +73,73 @@ impl ProcessingSource for StorageSource {
 }
 
 impl StorageSource {
+    async fn read_job_source(
+        &self,
+        job: &ProcessingJob,
+        max_bytes: usize,
+    ) -> Result<(String, Vec<u8>), ExtractionError> {
+        let Some(media_type) = job.contract_media_type() else {
+            return self
+                .read_source(
+                    job.tenant_id(),
+                    job.document_id(),
+                    job.document_content_revision(),
+                )
+                .await;
+        };
+        let revision_id = job
+            .document_revision_id()
+            .ok_or(ExtractionError::SourceRevisionMismatch)?;
+        let binding = self
+            .managed
+            .binding(job.tenant_id(), job.document_id())
+            .await
+            .map_err(|_| ExtractionError::Internal)?
+            .ok_or(ExtractionError::SourceNotFound)?;
+        let proof = self
+            .managed
+            .revision(
+                job.tenant_id(),
+                binding.contract_id,
+                job.document_id(),
+                revision_id,
+            )
+            .await
+            .map_err(|_| ExtractionError::Internal)?
+            .ok_or(ExtractionError::SourceNotFound)?;
+        if !proof.is_current
+            || proof.status != DocumentStatusView::Active
+            || proof.revision_no != job.document_content_revision()
+            || proof.mime != media_type.as_str()
+        {
+            return Err(ExtractionError::SourceRevisionMismatch);
+        }
+        if proof
+            .size_bytes
+            .is_some_and(|size| usize::try_from(size).map_or(true, |size| size > max_bytes))
+        {
+            return Err(ExtractionError::ContentTooLarge);
+        }
+        let key = ObjectKey::new(proof.storage_key())
+            .map_err(|_| ExtractionError::SourceRevisionMismatch)?;
+        let bytes = self
+            .storage
+            .get_object(&key)
+            .await
+            .map_err(|error| match error {
+                StorageError::NotFound(_) => ExtractionError::SourceNotFound,
+                StorageError::TooLarge(_) => ExtractionError::ContentTooLarge,
+                _ => ExtractionError::Internal,
+            })?;
+        if bytes.len() > max_bytes {
+            return Err(ExtractionError::ContentTooLarge);
+        }
+        if !proof.matches_bytes(&bytes) {
+            return Err(ExtractionError::SourceRevisionMismatch);
+        }
+        Ok((proof.mime, bytes.to_vec()))
+    }
+
     async fn put_text_artifact(
         &self,
         tenant_id: Uuid,
@@ -90,6 +160,48 @@ impl StorageSource {
             .await
             .map_err(|_| ExtractionError::Internal)?;
         Ok(key)
+    }
+
+    async fn inline_text(
+        &self,
+        queries: &dyn ProcessingJobQuery,
+        job: &ProcessingJob,
+        max_bytes: usize,
+    ) -> Result<(String, TextArtifact), ExtractionError> {
+        if let Some(media_type) = job.contract_media_type() {
+            let checkpoint = queries
+                .contract_text_checkpoint(job.tenant_id(), job.id(), job.attempt_count())
+                .await
+                .map_err(map_repository_error)?
+                .ok_or(ExtractionError::SourceNotFound)?;
+            let key = ObjectKey::new(checkpoint.contract_artifact_key(job)?)
+                .map_err(|_| ExtractionError::SourceRevisionMismatch)?;
+            let bytes = self
+                .storage
+                .get_object(&key)
+                .await
+                .map_err(|error| match error {
+                    StorageError::NotFound(_) => ExtractionError::SourceNotFound,
+                    StorageError::TooLarge(_) => ExtractionError::ContentTooLarge,
+                    _ => ExtractionError::Internal,
+                })?;
+            let artifact = checkpoint.verified_contract_text(job, &bytes, max_bytes)?;
+            return Ok((media_type.as_str().to_owned(), artifact));
+        }
+        let (content_type, bytes) = self
+            .read_source(
+                job.tenant_id(),
+                job.document_id(),
+                job.document_content_revision(),
+            )
+            .await?;
+        let artifact = extract_text_artifact(
+            &content_type,
+            job.document_content_revision(),
+            &bytes,
+            max_bytes,
+        )?;
+        Ok((content_type, artifact))
     }
 }
 
@@ -194,7 +306,7 @@ async fn main() -> anyhow::Result<()> {
     };
     let storage = build_storage(&config.storage).await?;
 
-    let (execution, queries, documents) =
+    let (execution, queries, documents, managed, upload_cleanup) =
         match config.database.backend {
             WorkerDatabaseBackend::Sqlite => {
                 let url =
@@ -207,11 +319,16 @@ async fn main() -> anyhow::Result<()> {
                 let processing = Arc::new(document_processing_sqlite::SqliteProcessingStore::new(
                     pool.clone(),
                 ));
-                let document = Arc::new(document_sqlite::SqliteCreateDocumentUnitOfWork::new(pool));
+                let document = Arc::new(document_sqlite::SqliteCreateDocumentUnitOfWork::new(
+                    pool.clone(),
+                ));
                 (
                     processing.clone() as Arc<dyn ProcessingExecutionUnitOfWork>,
                     processing as Arc<dyn ProcessingJobQuery>,
-                    document as Arc<dyn DocumentRepository>,
+                    document.clone() as Arc<dyn DocumentRepository>,
+                    Arc::new(document_sqlite::SqliteDocumentDetailQuery::new(pool))
+                        as Arc<dyn ManagedDocumentQuery>,
+                    document as Arc<dyn ManagedUploadCleanupPort>,
                 )
             }
             WorkerDatabaseBackend::Postgres => {
@@ -227,21 +344,29 @@ async fn main() -> anyhow::Result<()> {
                     document_processing_postgres::PostgresProcessingStore::new(pool.clone()),
                 );
                 let document = Arc::new(document_postgres::PostgresCreateDocumentUnitOfWork::new(
-                    pool,
+                    pool.clone(),
                 ));
                 (
                     processing.clone() as Arc<dyn ProcessingExecutionUnitOfWork>,
                     processing as Arc<dyn ProcessingJobQuery>,
-                    document as Arc<dyn DocumentRepository>,
+                    document.clone() as Arc<dyn DocumentRepository>,
+                    Arc::new(document_postgres::PostgresDocumentDetailQuery::new(pool))
+                        as Arc<dyn ManagedDocumentQuery>,
+                    document as Arc<dyn ManagedUploadCleanupPort>,
                 )
             }
         };
-    let source = StorageSource { documents, storage };
+    let source = StorageSource {
+        documents,
+        managed,
+        storage,
+    };
     let services = WorkerServices { execution, queries };
 
     tracing::info!(worker_id = %config.worker_id, concurrency = config.concurrency, "business-worker ready");
     let mut shutdown = Box::pin(shutdown_signal());
     let mut next_poll = Instant::now();
+    let mut next_upload_cleanup = Instant::now();
     let services = Arc::new(services);
     let source = Arc::new(source);
     let permits = Arc::new(tokio::sync::Semaphore::new(config.concurrency as usize));
@@ -262,6 +387,12 @@ async fn main() -> anyhow::Result<()> {
                 if reap.joined > 0 {
                     tracing::debug!(worker_id = %config.worker_id, completed = reap.completed, join_errors = reap.join_errors, "reaped completed processing tasks");
                 }
+            }
+            () = sleep(next_upload_cleanup.saturating_duration_since(Instant::now())) => {
+                if reconcile_managed_upload(upload_cleanup.as_ref(), source.storage.as_ref()).await.is_err() {
+                    tracing::warn!("managed document upload cleanup will retry");
+                }
+                next_upload_cleanup = Instant::now() + Duration::from_secs(2);
             }
             () = sleep(next_poll.saturating_duration_since(Instant::now())) => {
                 let now = Utc::now();
@@ -308,6 +439,27 @@ async fn main() -> anyhow::Result<()> {
         if let Err(error) = joined {
             tracing::error!(worker_id = %config.worker_id, error = %error, "processing task join failed during graceful drain");
         }
+    }
+    Ok(())
+}
+
+async fn reconcile_managed_upload(
+    cleanup: &dyn ManagedUploadCleanupPort,
+    storage: &dyn ObjectStorageClient,
+) -> anyhow::Result<()> {
+    let Some(attempt) = cleanup.claim_expired_upload().await? else {
+        return Ok(());
+    };
+    let object = DocumentContentReference::new_revision(
+        attempt.tenant_id,
+        attempt.document_id,
+        attempt.revision_id,
+        ContentRevision::new(1)?,
+    )?;
+    let key = ObjectKey::new(object.as_storage_key())?;
+    match tokio::time::timeout(Duration::from_secs(5), storage.delete(&key)).await? {
+        Ok(()) | Err(StorageError::NotFound(_)) => cleanup.complete_expired_upload(attempt).await?,
+        Err(error) => return Err(error.into()),
     }
     Ok(())
 }
@@ -409,7 +561,9 @@ async fn process_claimed(
         tracing::warn!(job_id = %job.id(), step = %step, failure_code = error.code(), correlation_id = job.correlation_id().unwrap_or("-"), "processing job step failed");
     } else if lease_proven {
         metrics::record_attempt(metrics::AttemptOutcome::Succeeded);
-        if job.status() == document_processing::ProcessingJobStatus::Running {
+        if job.status() == document_processing::ProcessingJobStatus::Running
+            && step != document_processing::ProcessingStepKind::ValidateCandidate
+        {
             if let Err(error) = services
                 .execution
                 .release_job(job.tenant_id(), job.id(), &fence, Utc::now())
@@ -439,11 +593,7 @@ async fn process_step(
     match job.current_step() {
         ProcessingStepKind::ValidateSource => {
             source
-                .read_source(
-                    job.tenant_id(),
-                    job.document_id(),
-                    job.document_content_revision(),
-                )
+                .read_job_source(job, config.max_content_bytes)
                 .await?;
             heartbeat.ensure_alive()?;
             services
@@ -472,11 +622,7 @@ async fn process_step(
         }
         ProcessingStepKind::DetectType => {
             let (content_type, _) = source
-                .read_source(
-                    job.tenant_id(),
-                    job.document_id(),
-                    job.document_content_revision(),
-                )
+                .read_job_source(job, config.max_content_bytes)
                 .await?;
             if !matches!(
                 content_type.as_str(),
@@ -511,11 +657,7 @@ async fn process_step(
         }
         ProcessingStepKind::ExtractText => {
             let (content_type, bytes) = source
-                .read_source(
-                    job.tenant_id(),
-                    job.document_id(),
-                    job.document_content_revision(),
-                )
+                .read_job_source(job, config.max_content_bytes)
                 .await?;
             let artifact = extract_text_artifact(
                 &content_type,
@@ -626,23 +768,14 @@ async fn process_step(
             {
                 Some(candidate) => candidate,
                 None if config.ai_mode == AiMode::Inline => {
-                    let (content_type, bytes) = source
-                        .read_source(
-                            job.tenant_id(),
-                            job.document_id(),
-                            job.document_content_revision(),
-                        )
+                    let (content_type, artifact) = source
+                        .inline_text(services.queries.as_ref(), job, config.max_content_bytes)
                         .await?;
-                    let artifact = extract_text_artifact(
-                        &content_type,
-                        job.document_content_revision(),
-                        &bytes,
-                        config.max_content_bytes,
-                    )?;
                     DeterministicLocalExtractor
                         .extract(ExtractionRequest {
                             tenant_id: job.tenant_id(),
                             job_id: job.id(),
+                            profile: job.extraction_profile(),
                             content_revision: artifact.content_revision,
                             content_type,
                             text: artifact.text,

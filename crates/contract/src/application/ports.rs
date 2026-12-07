@@ -433,6 +433,7 @@ pub struct RejectionContext {
     pub preparation: Option<PreparationAuditRef>,
     pub expected_version: i64,
     pub version_no: i64,
+    pub document_id: Option<Uuid>,
     pub revision_id: Option<Uuid>,
     pub content_revision: Option<i64>,
     pub candidate: Option<CandidateRef>,
@@ -449,6 +450,16 @@ pub struct PreparationAuditRef {
 #[async_trait]
 pub trait ContractStore: Send + Sync {
     async fn get(&self, tenant_id: Uuid, id: Uuid) -> Result<Option<Contract>, Error>;
+
+    /// Whether the requested source is linked or part of a retained version.
+    async fn retains_source(
+        &self,
+        _target: Target,
+        _document_id: Uuid,
+        _revision_id: Uuid,
+    ) -> Result<bool, Error> {
+        Err(Error::Unavailable)
+    }
 
     /// Apply authorization and filters before pagination. Cursor validation is owner-scoped.
     async fn list(

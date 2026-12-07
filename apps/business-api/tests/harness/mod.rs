@@ -143,7 +143,15 @@ pub struct TestApp {
     pub router: axum::Router,
     pub tenant: Uuid,
     _jwks: JwksServer,
-    _temp: TempDir,
+    temp: TempDir,
+}
+
+impl TestApp {
+    pub fn sqlite_worker_paths(&self) -> (String, std::path::PathBuf) {
+        let path = self.temp.path().join("api.db");
+        let database = format!("sqlite://{}", path.to_string_lossy().replace('\\', "/"));
+        (database, self.temp.path().join("storage"))
+    }
 }
 
 /// Minimal unique scratch directory (removed on drop best effort).
@@ -256,7 +264,7 @@ pub async fn sqlite_app(bootstrap_admin_subject: Option<&str>) -> TestApp {
         router,
         tenant,
         _jwks: jwks,
-        _temp: temp,
+        temp,
     }
 }
 
@@ -291,7 +299,7 @@ pub async fn postgres_app(bootstrap_admin_subject: Option<&str>) -> TestApp {
         router,
         tenant,
         _jwks: jwks,
-        _temp: storage,
+        temp: storage,
     }
 }
 

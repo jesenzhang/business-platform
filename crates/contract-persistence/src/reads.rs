@@ -191,6 +191,37 @@ pub(crate) const READ_RECEIPT: &str = "SELECT fingerprint, access, response FROM
 
 #[async_trait::async_trait]
 impl ContractStore for SqlContractStore {
+    async fn retains_source(
+        &self,
+        target: Target,
+        document_id: Uuid,
+        revision_id: Uuid,
+    ) -> Result<bool, Error> {
+        const PG: &str = "SELECT EXISTS (
+            SELECT 1 FROM contract_aggregates c WHERE c.tenant_id=$1 AND c.contract_id=$2
+                AND ((c.linked_source::jsonb->>'document_id'=$3 AND c.linked_source::jsonb->>'revision_id'=$4)
+                    OR EXISTS (SELECT 1 FROM contract_versions v WHERE v.tenant_id=c.tenant_id AND v.contract_id=c.contract_id
+                        AND v.snapshot::jsonb->'source'->>'document_id'=$3 AND v.snapshot::jsonb->'source'->>'revision_id'=$4))
+        )";
+        const SQLITE: &str = "SELECT EXISTS (
+            SELECT 1 FROM contract_aggregates c WHERE c.tenant_id=$1 AND c.contract_id=$2
+                AND ((json_extract(c.linked_source,'$.document_id')=$3 AND json_extract(c.linked_source,'$.revision_id')=$4)
+                    OR EXISTS (SELECT 1 FROM contract_versions v WHERE v.tenant_id=c.tenant_id AND v.contract_id=c.contract_id
+                        AND json_extract(v.snapshot,'$.source.document_id')=$3 AND json_extract(v.snapshot,'$.source.revision_id')=$4))
+        )";
+        let statement = match self.pool {
+            Pool::Postgres(_) => PG,
+            Pool::Sqlite(_) => SQLITE,
+        };
+        on_pool!(&self.pool, pool => sqlx::query_scalar(statement)
+            .bind(target.tenant_id.to_string())
+            .bind(target.contract_id.to_string())
+            .bind(document_id.to_string())
+            .bind(revision_id.to_string())
+            .fetch_one(pool).await
+        )
+        .map_err(|_| Error::Unavailable)
+    }
     async fn get(&self, tenant_id: Uuid, id: Uuid) -> Result<Option<Contract>, Error> {
         let row: Option<AggregateRow> = on_pool!(&self.pool, pool => sqlx::query_as(
             "SELECT c.organization_unit_id, c.aggregate_version, c.current_version, c.created_at_us,

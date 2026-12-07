@@ -472,6 +472,8 @@ pub enum AuditError {
     ChainBroken,
     #[error("audit query cursor is invalid")]
     InvalidCursor,
+    #[error("audit verification requires access to the entire chain")]
+    ScopeDenied,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -549,6 +551,15 @@ pub trait AuditQuery: Send + Sync {
         &self,
         scope: AuditChainScope,
     ) -> Result<AuditChainVerification, AuditError>;
+
+    /// Verify only if every event in the same owner snapshot was previously authorized.
+    async fn verify_visible_chain(
+        &self,
+        _scope: AuditChainScope,
+        _visible: &std::collections::HashSet<Uuid>,
+    ) -> Result<AuditChainVerification, AuditError> {
+        Err(AuditError::ScopeDenied)
+    }
 }
 
 pub fn hash_record(event: &AuditEvent) -> Result<String, AuditError> {

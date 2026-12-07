@@ -219,6 +219,7 @@ impl Preparation {
             }),
             expected_version: self.expected_version,
             version_no: self.version_no,
+            document_id: Some(self.source.document_id().get()),
             revision_id: Some(self.source.revision_id().get()),
             content_revision: Some(self.source.content_revision()),
             candidate,

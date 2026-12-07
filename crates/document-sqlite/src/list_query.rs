@@ -20,11 +20,24 @@ impl SqliteDocumentListQuery {
 #[async_trait]
 impl DocumentListQuery for SqliteDocumentListQuery {
     async fn execute(&self, request: DocumentListRequest) -> Result<DocumentListPage, QueryError> {
+        self.execute_scoped(request, &[]).await
+    }
+
+    async fn execute_scoped(
+        &self,
+        request: DocumentListRequest,
+        visible_managed: &[uuid::Uuid],
+    ) -> Result<DocumentListPage, QueryError> {
         let limit = request.limit.clamp(1, 200);
         let mut builder = QueryBuilder::<Sqlite>::new(
             "SELECT id, original_filename, content_type, status, version, content_revision, current_revision_id, size_bytes, created_at, updated_at FROM documents WHERE tenant_id = ",
         );
         builder.push_bind(request.tenant_id.to_string());
+        let visibility = serde_json::to_string(visible_managed).map_err(|_| QueryError::Failed)?;
+        builder
+            .push(" AND (managed_contract_id IS NULL OR id IN (SELECT value FROM json_each(")
+            .push_bind(visibility)
+            .push(")))");
         if let Some(status) = request.filter.status {
             builder.push(" AND status = ").push_bind(status.as_str());
         }
@@ -87,6 +100,16 @@ impl DocumentListQuery for SqliteDocumentListQuery {
         tenant_id: uuid::Uuid,
         filter: document::query::DocumentListFilter,
     ) -> Result<u64, QueryError> {
+        self.count_scoped(tenant_id, filter, &[]).await
+    }
+
+    async fn count_scoped(
+        &self,
+        tenant_id: uuid::Uuid,
+        filter: document::query::DocumentListFilter,
+        visible_managed: &[uuid::Uuid],
+    ) -> Result<u64, QueryError> {
+        let visibility = serde_json::to_string(visible_managed).map_err(|_| QueryError::Failed)?;
         let count = sqlx::query_scalar::<_, i64>(
             r"SELECT COUNT(*)
               FROM documents
@@ -94,7 +117,8 @@ impl DocumentListQuery for SqliteDocumentListQuery {
                 AND (?2 IS NULL OR status = ?2)
                 AND (?3 IS NULL OR original_filename LIKE '%' || ?3 || '%' ESCAPE '\')
                 AND (?4 IS NULL OR created_at >= ?4)
-                AND (?5 IS NULL OR created_at < ?5)",
+                AND (?5 IS NULL OR created_at < ?5)
+                AND (managed_contract_id IS NULL OR id IN (SELECT value FROM json_each(?6)))",
         )
         .bind(tenant_id.to_string())
         .bind(filter.status.map(|value| value.as_str().to_string()))
@@ -106,6 +130,7 @@ impl DocumentListQuery for SqliteDocumentListQuery {
         )
         .bind(filter.created_after.map(|value| value.to_rfc3339()))
         .bind(filter.created_before.map(|value| value.to_rfc3339()))
+        .bind(visibility)
         .fetch_one(&self.pool)
         .await
         .map_err(map_query_error)?;

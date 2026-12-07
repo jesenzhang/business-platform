@@ -3,7 +3,11 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 use uuid::Uuid;
 
-use super::error::ProcessingDomainError;
+use super::{
+    contract_profile::{ContractMediaType, CONTRACT_FIELDS_V1},
+    error::ProcessingDomainError,
+    FieldExtractionProfile,
+};
 
 const INITIAL_VERSION: i64 = 1;
 
@@ -236,6 +240,13 @@ pub struct ProcessingJob {
     /// originating `X-Request-Id`). Carried into AI tasks, audit records and
     /// worker logs; never a secret and never derived from document content.
     correlation_id: Option<String>,
+    contract_run: Option<ContractRun>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ContractRun {
+    media_type: ContractMediaType,
+    number: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -292,6 +303,7 @@ impl ProcessingJob {
             fence_version: 0,
             lease: None,
             correlation_id: None,
+            contract_run: None,
         })
     }
 
@@ -493,7 +505,74 @@ impl ProcessingJob {
             fence_version,
             lease,
             correlation_id: None,
+            contract_run: None,
         })
+    }
+
+    /// Select the managed profile against the immutable source revision.
+    pub fn bind_contract_profile(
+        &mut self,
+        media_type: ContractMediaType,
+    ) -> Result<(), ProcessingDomainError> {
+        if self.document_revision_id.is_none() || self.contract_run.is_some() {
+            return Err(ProcessingDomainError::InvalidContractRun);
+        }
+        self.contract_run = Some(ContractRun {
+            media_type,
+            number: None,
+        });
+        Ok(())
+    }
+
+    /// Called by the DI adapter after allocating the next run in its transaction.
+    pub fn bind_contract_run_no(&mut self, number: i64) -> Result<(), ProcessingDomainError> {
+        let run = self
+            .contract_run
+            .as_mut()
+            .ok_or(ProcessingDomainError::InvalidContractRun)?;
+        if number < 1 || run.number.is_some() {
+            return Err(ProcessingDomainError::InvalidContractRun);
+        }
+        run.number = Some(number);
+        Ok(())
+    }
+
+    /// Restore the complete persisted run identity or an original generic job.
+    pub fn rehydrate_contract_run(
+        &mut self,
+        profile: Option<&str>,
+        media_type: Option<&str>,
+        run_no: Option<i64>,
+    ) -> Result<(), ProcessingDomainError> {
+        match (profile, media_type, run_no) {
+            (Some(CONTRACT_FIELDS_V1), Some(media_type), Some(run_no)) if run_no > 0 => {
+                let media_type = ContractMediaType::try_from(media_type)
+                    .map_err(|_| ProcessingDomainError::InvalidContractRun)?;
+                self.bind_contract_profile(media_type)?;
+                self.bind_contract_run_no(run_no)
+            }
+            (None, None, None) => Ok(()),
+            _ => Err(ProcessingDomainError::InvalidContractRun),
+        }
+    }
+
+    #[must_use]
+    pub fn contract_media_type(&self) -> Option<ContractMediaType> {
+        self.contract_run.map(|run| run.media_type)
+    }
+
+    #[must_use]
+    pub fn contract_run_no(&self) -> Option<i64> {
+        self.contract_run.and_then(|run| run.number)
+    }
+
+    #[must_use]
+    pub const fn extraction_profile(&self) -> FieldExtractionProfile {
+        if self.contract_run.is_some() {
+            FieldExtractionProfile::ContractFieldsV1
+        } else {
+            FieldExtractionProfile::DocumentGenericV1
+        }
     }
 
     /// Attach the request/correlation identity of the enqueueing call. Used

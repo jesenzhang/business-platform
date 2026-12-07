@@ -1,5 +1,7 @@
 pub mod admin;
+mod contracts;
 pub mod documents;
+mod governance_visibility;
 pub mod health;
 pub mod iam_admin;
 mod operations;
@@ -48,6 +50,7 @@ pub fn create_router(
     let authz_state = Arc::clone(&state);
 
     let protected_routes = Router::new()
+        .merge(contracts::router())
         .nest("/api/v1/documents", documents::router())
         .route("/api/v1/processing-jobs", get(processing::list_jobs))
         .route("/api/v1/operations/overview", get(operations::overview))

@@ -37,34 +37,39 @@ use organization::ports::{
 /// table, which would collide between this crate and the document catalogs
 /// sharing one local database, so organization keeps its own ledger table.
 pub async fn run_migrations(pool: &SqlitePool) -> Result<(), sqlx::Error> {
+    const FOUNDATION: &str = include_str!("../migrations/001_organization_foundation.sql");
+    const AUTHORITY: &str = include_str!("../migrations/002_authority_versions.sql");
+    let migrations = [(1_i64, FOUNDATION), (2_i64, AUTHORITY)];
+    let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS organization_migrations (version INTEGER PRIMARY KEY, checksum BLOB NOT NULL, applied_at TEXT NOT NULL)",
-    )
-    .execute(pool)
-    .await?;
-    let applied = sqlx::query_scalar::<_, i64>(
-        "SELECT COALESCE(MAX(version), 0) FROM organization_migrations",
-    )
-    .fetch_one(pool)
-    .await?;
-    if applied < 1 {
-        let mut transaction = pool.begin().await?;
-        sqlx::raw_sql(include_str!(
-            "../migrations/001_organization_foundation.sql"
-        ))
-        .execute(&mut *transaction)
-        .await?;
-        sqlx::query(
-            "INSERT INTO organization_migrations (version, checksum, applied_at) VALUES (?1, ?2, ?3)",
-        )
-        .bind(1_i64)
-        .bind(include_bytes!("../migrations/001_organization_foundation.sql").as_slice())
-        .bind(Utc::now().to_rfc3339())
-        .execute(&mut *transaction)
-        .await?;
-        transaction.commit().await?;
+    ).execute(&mut *transaction).await?;
+    let applied: Vec<(i64, Vec<u8>)> =
+        sqlx::query_as("SELECT version, checksum FROM organization_migrations ORDER BY version")
+            .fetch_all(&mut *transaction)
+            .await?;
+    if applied.len() > migrations.len()
+        || applied
+            .iter()
+            .zip(migrations)
+            .any(|((version, checksum), (expected, body))| {
+                *version != expected
+                    || !std::str::from_utf8(checksum).is_ok_and(|stored| {
+                        stored.replace("\r\n", "\n") == body.replace("\r\n", "\n")
+                    })
+            })
+    {
+        return Err(sqlx::Error::Protocol(
+            "Organization migration ledger differs from the compiled catalog".to_owned(),
+        ));
     }
-    Ok(())
+    for (version, body) in migrations.into_iter().skip(applied.len()) {
+        sqlx::raw_sql(body).execute(&mut *transaction).await?;
+        sqlx::query("INSERT INTO organization_migrations (version, checksum, applied_at) VALUES (?1, ?2, ?3)")
+            .bind(version).bind(body.as_bytes()).bind(Utc::now().to_rfc3339())
+            .execute(&mut *transaction).await?;
+    }
+    transaction.commit().await
 }
 
 /// `SQLite` organization store. One adapter serves both organization ports.
@@ -1277,6 +1282,16 @@ impl OrganizationCommandPort for SqliteOrganizationStore {
 
 #[async_trait]
 impl OrganizationQueryPort for SqliteOrganizationStore {
+    async fn authority_version(&self, tenant_id: Uuid) -> Result<i64, OrganizationStoreError> {
+        sqlx::query_scalar(
+            "SELECT COALESCE((SELECT version FROM organization_authority WHERE tenant_id=?1),0)",
+        )
+        .bind(tenant_id.to_string())
+        .fetch_one(&self.pool)
+        .await
+        .map_err(map_sqlx_error)
+    }
+
     async fn get_unit(
         &self,
         tenant_id: Uuid,

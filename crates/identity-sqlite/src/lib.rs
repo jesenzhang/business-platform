@@ -35,31 +35,44 @@ use identity::ports::{
 /// table, which would collide between this crate and the document catalogs
 /// sharing one local database, so identity keeps its own ledger table.
 pub async fn run_migrations(pool: &SqlitePool) -> Result<(), sqlx::Error> {
+    const FOUNDATION: &str = include_str!("../migrations/001_identity_foundation.sql");
+    const AUTHORITY: &str = include_str!("../migrations/002_authority_versions.sql");
+    let migrations = [(1_i64, FOUNDATION), (2_i64, AUTHORITY)];
+    let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS identity_migrations (version INTEGER PRIMARY KEY, checksum BLOB NOT NULL, applied_at TEXT NOT NULL)",
-    )
-    .execute(pool)
-    .await?;
-    let applied =
-        sqlx::query_scalar::<_, i64>("SELECT COALESCE(MAX(version), 0) FROM identity_migrations")
-            .fetch_one(pool)
+    ).execute(&mut *transaction).await?;
+    let applied: Vec<(i64, Vec<u8>)> =
+        sqlx::query_as("SELECT version, checksum FROM identity_migrations ORDER BY version")
+            .fetch_all(&mut *transaction)
             .await?;
-    if applied < 1 {
-        let mut transaction = pool.begin().await?;
-        sqlx::raw_sql(include_str!("../migrations/001_identity_foundation.sql"))
-            .execute(&mut *transaction)
-            .await?;
+    if applied.len() > migrations.len()
+        || applied
+            .iter()
+            .zip(migrations)
+            .any(|((version, checksum), (expected, body))| {
+                *version != expected
+                    || !std::str::from_utf8(checksum).is_ok_and(|stored| {
+                        stored.replace("\r\n", "\n") == body.replace("\r\n", "\n")
+                    })
+            })
+    {
+        return Err(sqlx::Error::Protocol(
+            "Identity migration ledger differs from the compiled catalog".to_owned(),
+        ));
+    }
+    for (version, body) in migrations.into_iter().skip(applied.len()) {
+        sqlx::raw_sql(body).execute(&mut *transaction).await?;
         sqlx::query(
             "INSERT INTO identity_migrations (version, checksum, applied_at) VALUES (?1, ?2, ?3)",
         )
-        .bind(1_i64)
-        .bind(include_bytes!("../migrations/001_identity_foundation.sql").as_slice())
+        .bind(version)
+        .bind(body.as_bytes())
         .bind(Utc::now().to_rfc3339())
         .execute(&mut *transaction)
         .await?;
-        transaction.commit().await?;
     }
-    Ok(())
+    transaction.commit().await
 }
 
 /// `SQLite` identity store. One adapter serves all four identity ports.
@@ -1090,6 +1103,19 @@ impl IdentityCommandPort for SqliteIdentityStore {
 
 #[async_trait]
 impl IdentityQueryPort for SqliteIdentityStore {
+    async fn authority_versions(
+        &self,
+        tenant_id: Uuid,
+        user_id: Uuid,
+    ) -> Result<(i64, i64), IdentityStoreError> {
+        sqlx::query_as("SELECT COALESCE((SELECT version FROM identity_user_authority WHERE user_id=?2),0), COALESCE((SELECT version FROM identity_membership_authority WHERE tenant_id=?1 AND user_id=?2),0)")
+        .bind(tenant_id.to_string())
+        .bind(user_id.to_string())
+        .fetch_one(&self.pool)
+        .await
+        .map_err(map_sqlx_error)
+    }
+
     async fn get_tenant_user(
         &self,
         tenant_id: Uuid,

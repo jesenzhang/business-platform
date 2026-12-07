@@ -38,6 +38,8 @@ DI 在受管修订内给新建 Job 分配持久、单调的运行序号。Prepar
 
 **最后准入与时间**。Identity、Organization、Policy、DM 和 DI 公开所需的权威只读业务视图及单调版本。以每个 Owner 本地事务内关联变更的版本作为栅栏，覆盖主体启用/成员资格、绑定与角色权限、组织范围、DM 受管标记/修订/可用性、DI 最新 Job/候选与审阅。范围包含集合成员变化，版本不可复用。执行先读取所有适用 Owner 的版本，再读取相应视图并计算授权与来源，然后记录暂定的 `admitted_at` 并重新读取所有适用 Owner 的版本。只有全部首尾版本一致，暂定时间才成为有效的共同准入点。任何已观察到的版本变化都导致拒绝，即使变化发生在暂定时间之后。只有在最终校验全通过时，发生于有效准入点之后且未被此次尾读观察到的变更才可按后续动作排序。Policy 结果绑定 tenant、principal、操作、权限键、Contract 及 Document 的真实资源范围，以及该快照中最早的授权时间边界（包括身份凭据与角色绑定到期）。若不存在时间限制，则以准备过期时间为上限。依赖读失败返回 503，视图改变或授权过期时明确拒绝，客户端重新 Prepare。Apply 始终验证 DI。签署始终使用 Contract 已封存的出处与当前 DM 修订，来源校验不包含 DI。S4 使用实际适配器交错测试首读与决策之间、暂定时间与受影响 Owner 尾读之间发生的撤权/失效/修订推进，以及版本确认后未被尾读观察到的后续变更。各 Owner 独立维护本地事务及私有数据边界。
 
+DI 的受管候选读取契约先对照持久化的 Job、租户、候选和内容版本，再从 Job 的不可变来源取出精确修订 ID。Provider 响应仅提供字段值和证据位置。
+
 Contract 在本地事务中按 `expected_version` 做 CAS，并在条件更新消费确认凭据前检查数据库时钟早于准备和授权到期时间。凭据、幂等结果、Candidate 已应用唯一记录、版本/签署、审计与 Outbox 原子提交。并发中的失败方不写版本。事务前崩溃可重试，事务后使用同幂等键经重新授权读取原结果。完成通知通过现有 Outbox；首轮只需这一用途，无异步跨上下文写入、Inbox 消费或新流程引擎。日志、事件和审计不保存 nonce 或 Preview digest 可重放凭据。
 
 ## 权限与内容边界
@@ -60,6 +62,8 @@ Contract 在本地事务中按 `expected_version` 做 CAS，并在条件更新�
 `/operations/overview` 的文档总数、近期 Job、状态计数、Finding 和审计摘要按调用者可见范围计算，在 limit、count 及分页前执行过滤。一般审计与治理的公开入口同样先满足原权限，且对含受管资源引用的输出执行 Contract/Document 范围检查。找不到可信受管范围时隐藏该项。普通历史文档未声明受管时沿用原授权协议；受管路由和存在关联的资源在无法判断状态时 fail-closed。受管资源旁路测试覆盖普通 API、列表/总览统计、审计引用、CLI/MCP、同租户错主体与错合同。相关协作作为跨上下文公开契约需要 [ADR-0030](../../adr/ADR-0030-contract-source-and-apply-authority.md)。
 
 合同读模型把正式字段和出处拆开。Document 引用与修订标识只在满足该来源的 `document.read` 和受管范围时返回。Processing Job、候选、证据、审阅 ID 及相关出处只在同一 Document 来源可读且满足 DI 的相应只读授权时返回。任一来源不存在、访问被拒绝或无法安全确定时，合同列表、详情和版本读请求仍返回同样形状的正式合同结果，并完全省略对应可选出处字段。响应不添加隐藏计数、占位字段、授权错误或原因来区分这些情况。测试对比仅具 `contract.read` 的主体读取有隐藏出处及无出处的版本，且验证源端点仍按自身授权返回 403/404。
+
+治理扫描的可选资源类型固定为 `processing_job`。按 Job 扫描时先解析并授权实际 Job 范围，历史扫描按旧适配器实际查询到的 Job 范围显示。返回租户范围扫描与审计链验证结果还要求调用者持有覆盖整个租户的 Contract 和 Document 读取权限。权限判定独立于租户里是否已存在受管合同文档。
 
 ## Application 与 HTTP v1
 
@@ -100,7 +104,7 @@ Contract 在本地事务中按 `expected_version` 做 CAS，并在条件更新�
 | 应用 | `contract.fields_applied.v1` × 1 | `candidate_id: UUID`, `candidate_version: i64`, `review_id: UUID`, `revision_id: UUID`, `changed_fields: string[]` |
 | 签署 | `contract.version_signed.v1` × 1 | `document_id: UUID`, `revision_id: UUID`, `signed_at: RFC 3339` |
 
-受管上传使用 Document Owner 的既有事件。准备、预览、拒绝及幂等重放不新发 Contract 事件。每个已提交命令在本地事务生成冻结的一组 event_id。Outbox 允许至少一次投递，重投同 event_id 不造成重复效果。事件按 Confidential 受控访问，仅携带上述引用。审计记录关联原始与执行 request/trace、版本、候选/审阅/修订标识和稳定拒绝码，字段值、正文、nonce、摘要凭据及存储位置不进入审计和事件。拒绝不得伪装为正式业务事件。
+受管上传由 Document Owner 发布 `document.contract-source.created.v1`，payload 为 `document_id`、`contract_id` 与 `revision_id`。普通文档沿用 `document.created` v1 契约。准备、预览、拒绝及幂等重放不新发 Contract 事件。每个已提交命令在本地事务生成冻结的一组 event_id。Outbox 允许至少一次投递，重投同 event_id 不造成重复效果。事件按 Confidential 受控访问，仅携带上述引用。审计记录关联原始与执行 request/trace、版本、候选/审阅/修订标识和稳定拒绝码，字段值、正文、nonce、摘要凭据及存储位置不进入审计和事件。拒绝不得伪装为正式业务事件。机器可读定义见 [OpenAPI 的 ContractEventV1 和 ManagedDocumentCreatedV1 schema](../../../openapi.json)。
 
 ## 验收与回滚
 

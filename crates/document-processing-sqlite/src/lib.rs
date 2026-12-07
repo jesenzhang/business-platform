@@ -14,17 +14,20 @@ use data_repair::{
     RepairCommand, RepairError, RepairExecutionContext, RepairOutcome, RepairPreview, RepairResult,
     RepairVerification,
 };
+use document_processing::contract_profile::{ContractMediaType, CONTRACT_FIELDS_V1};
 use document_processing::domain::{
     CandidateReview, ExtractionCandidate, JobVersion, ProcessingJob, ProcessingJobStatus,
-    ProcessingStepKind, ProcessingStepStatus,
+    ProcessingStepKind, ProcessingStepStatus, TextCheckpoint,
 };
+use document_processing::ports::ProcessingReadScope;
 use document_processing::ports::{
     AiTask, CandidateQuery, ClaimedProcessingJob, ClassifiedProcessingFailure,
-    CompleteAiTaskCommand, ExecutionFence, FinalizeReviewCommand, FinalizeReviewResult,
-    ProcessingExecutionUnitOfWork, ProcessingFailureDisposition, ProcessingJobClaimPort,
-    ProcessingJobCommandPort, ProcessingJobCursor, ProcessingJobDetail, ProcessingJobListRequest,
-    ProcessingJobPage, ProcessingJobQuery, ProcessingJobStatusCounts, ProcessingRepositoryError,
-    ProcessingStepQuery, StepCheckpoint, StoredStep, TextArtifactReference,
+    CompleteAiTaskCommand, ContractRunQuery, ExecutionFence, FinalizeReviewCommand,
+    FinalizeReviewResult, ProcessingExecutionUnitOfWork, ProcessingFailureDisposition,
+    ProcessingJobClaimPort, ProcessingJobCommandPort, ProcessingJobCursor, ProcessingJobDetail,
+    ProcessingJobListRequest, ProcessingJobPage, ProcessingJobQuery, ProcessingJobStatusCounts,
+    ProcessingRepositoryError, ProcessingStepQuery, StepCheckpoint, StoredStep,
+    TextArtifactReference,
 };
 use runtime_governance::processing_repairs::ProcessingRepairPort;
 use serde_json::Value;
@@ -371,7 +374,33 @@ pub async fn run_migrations(pool: &SqlitePool) -> Result<(), sqlx::Error> {
         transaction.commit().await?;
     }
     ensure_revision1_finding_columns(pool).await?;
-    Ok(())
+    apply_contract_profile_migration(pool).await
+}
+
+async fn apply_contract_profile_migration(pool: &SqlitePool) -> Result<(), sqlx::Error> {
+    const MIGRATION: &str = include_str!("../migrations/009_contract_processing_profile.sql");
+    let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let applied: Option<Vec<u8>> =
+        sqlx::query_scalar("SELECT checksum FROM document_processing_migrations WHERE version = 9")
+            .fetch_optional(&mut *transaction)
+            .await?;
+    if let Some(checksum) = applied {
+        if checksum != MIGRATION.as_bytes() {
+            return Err(sqlx::Error::Protocol(
+                "Contract profile migration differs from the compiled catalog".to_owned(),
+            ));
+        }
+    } else {
+        sqlx::raw_sql(MIGRATION).execute(&mut *transaction).await?;
+        sqlx::query(
+            "INSERT INTO document_processing_migrations (version, checksum, applied_at) VALUES (9, ?1, ?2)",
+        )
+        .bind(MIGRATION.as_bytes())
+        .bind(Utc::now().to_rfc3339())
+        .execute(&mut *transaction)
+        .await?;
+    }
+    transaction.commit().await
 }
 
 async fn ensure_revision1_finding_columns(pool: &SqlitePool) -> Result<(), sqlx::Error> {
@@ -573,6 +602,9 @@ struct JobRow {
     created_at: String,
     updated_at: String,
     correlation_id: Option<String>,
+    contract_profile: Option<String>,
+    contract_media_type: Option<String>,
+    contract_run_no: Option<i64>,
 }
 
 #[derive(Debug, FromRow)]
@@ -699,6 +731,12 @@ fn to_job(row: JobRow) -> Result<ProcessingJob, ProcessingRepositoryError> {
         job.bind_document_revision(parse_uuid(&revision_id)?)
             .map_err(|_| ProcessingRepositoryError::Failed)?;
     }
+    job.rehydrate_contract_run(
+        row.contract_profile.as_deref(),
+        row.contract_media_type.as_deref(),
+        row.contract_run_no,
+    )
+    .map_err(|_| ProcessingRepositoryError::Failed)?;
     Ok(job)
 }
 
@@ -708,7 +746,7 @@ async fn load_job(
     job_id: Uuid,
 ) -> Result<Option<ProcessingJob>, ProcessingRepositoryError> {
     let row = sqlx::query_as::<_, JobRow>(
-        "SELECT id, tenant_id, document_id, document_revision_id, content_revision, request_key, status, current_step, attempt_count, max_attempts, next_attempt_at, cancel_requested_at, failure_code, failure_message, lease_owner, lease_token, lease_expires_at, fence_version, version, created_by, created_at, updated_at, correlation_id FROM document_processing_jobs WHERE tenant_id = ?1 AND id = ?2",
+        "SELECT id, tenant_id, document_id, document_revision_id, content_revision, request_key, status, current_step, attempt_count, max_attempts, next_attempt_at, cancel_requested_at, failure_code, failure_message, lease_owner, lease_token, lease_expires_at, fence_version, version, created_by, created_at, updated_at, correlation_id, contract_profile, contract_media_type, contract_run_no FROM document_processing_jobs WHERE tenant_id = ?1 AND id = ?2",
     )
     .bind(tenant_id.to_string())
     .bind(job_id.to_string())
@@ -723,7 +761,7 @@ async fn load_job_by_id(
     job_id: Uuid,
 ) -> Result<Option<ProcessingJob>, ProcessingRepositoryError> {
     let row = sqlx::query_as::<_, JobRow>(
-        "SELECT id, tenant_id, document_id, document_revision_id, content_revision, request_key, status, current_step, attempt_count, max_attempts, next_attempt_at, cancel_requested_at, failure_code, failure_message, lease_owner, lease_token, lease_expires_at, fence_version, version, created_by, created_at, updated_at, correlation_id FROM document_processing_jobs WHERE id = ?1",
+        "SELECT id, tenant_id, document_id, document_revision_id, content_revision, request_key, status, current_step, attempt_count, max_attempts, next_attempt_at, cancel_requested_at, failure_code, failure_message, lease_owner, lease_token, lease_expires_at, fence_version, version, created_by, created_at, updated_at, correlation_id, contract_profile, contract_media_type, contract_run_no FROM document_processing_jobs WHERE id = ?1",
     )
     .bind(job_id.to_string())
     .fetch_optional(&mut *connection)
@@ -791,19 +829,68 @@ async fn insert_steps(
     Ok(())
 }
 
+async fn allocate_contract_run(
+    connection: &mut SqliteConnection,
+    job: &ProcessingJob,
+) -> Result<i64, ProcessingRepositoryError> {
+    let revision = job
+        .document_revision_id()
+        .ok_or(ProcessingRepositoryError::Conflict)?;
+    sqlx::query_scalar(
+        "INSERT INTO document_processing_contract_sequences
+            (tenant_id, document_id, document_revision_id, last_run_no) VALUES (?1, ?2, ?3, 1)
+         ON CONFLICT (tenant_id, document_id, document_revision_id) DO UPDATE
+            SET last_run_no = document_processing_contract_sequences.last_run_no + 1
+         RETURNING last_run_no",
+    )
+    .bind(job.tenant_id().to_string())
+    .bind(job.document_id().to_string())
+    .bind(revision.to_string())
+    .fetch_one(connection)
+    .await
+    .map_err(map_sql_error)
+}
+
+#[async_trait]
+impl ContractRunQuery for SqliteProcessingStore {
+    async fn latest_contract_run(
+        &self,
+        tenant_id: Uuid,
+        document_id: Uuid,
+        document_revision_id: Uuid,
+    ) -> Result<Option<ProcessingJobDetail>, ProcessingRepositoryError> {
+        let id: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM document_processing_jobs
+             WHERE tenant_id = ?1 AND document_id = ?2 AND document_revision_id = ?3
+                 AND contract_run_no IS NOT NULL
+             ORDER BY contract_run_no DESC LIMIT 1",
+        )
+        .bind(tenant_id.to_string())
+        .bind(document_id.to_string())
+        .bind(document_revision_id.to_string())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sql_error)?;
+        match id {
+            Some(id) => self.detail(tenant_id, parse_uuid(&id)?).await,
+            None => Ok(None),
+        }
+    }
+}
+
 #[async_trait]
 impl ProcessingJobCommandPort for SqliteProcessingStore {
     async fn create(
         &self,
         job: &ProcessingJob,
     ) -> Result<ProcessingJob, ProcessingRepositoryError> {
-        let mut connection = self.pool.acquire().await.map_err(map_sql_error)?;
-        sqlx::query("BEGIN IMMEDIATE")
-            .execute(&mut *connection)
+        let mut connection = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(map_sql_error)?;
         let existing = sqlx::query_as::<_, JobRow>(
-            "SELECT id, tenant_id, document_id, document_revision_id, content_revision, request_key, status, current_step, attempt_count, max_attempts, next_attempt_at, cancel_requested_at, failure_code, failure_message, lease_owner, lease_token, lease_expires_at, fence_version, version, created_by, created_at, updated_at, correlation_id FROM document_processing_jobs WHERE tenant_id = ?1 AND document_id = ?2 AND request_key = ?3",
+            "SELECT id, tenant_id, document_id, document_revision_id, content_revision, request_key, status, current_step, attempt_count, max_attempts, next_attempt_at, cancel_requested_at, failure_code, failure_message, lease_owner, lease_token, lease_expires_at, fence_version, version, created_by, created_at, updated_at, correlation_id, contract_profile, contract_media_type, contract_run_no FROM document_processing_jobs WHERE tenant_id = ?1 AND document_id = ?2 AND request_key = ?3",
         )
         .bind(job.tenant_id().to_string())
         .bind(job.document_id().to_string())
@@ -815,18 +902,23 @@ impl ProcessingJobCommandPort for SqliteProcessingStore {
             let existing = to_job(existing)?;
             if existing.document_content_revision() != job.document_content_revision()
                 || existing.document_revision_id() != job.document_revision_id()
+                || existing.contract_media_type() != job.contract_media_type()
             {
-                rollback(&mut connection).await?;
                 return Err(ProcessingRepositoryError::IdempotencyConflict);
             }
-            sqlx::query("COMMIT")
-                .execute(&mut *connection)
-                .await
-                .map_err(map_sql_error)?;
+            connection.commit().await.map_err(map_sql_error)?;
             return Ok(existing);
         }
-        let result = sqlx::query(
-            "INSERT INTO document_processing_jobs (id, tenant_id, document_id, document_revision_id, content_revision, request_key, status, current_step, attempt_count, max_attempts, next_attempt_at, cancel_requested_at, failure_code, failure_message, lease_owner, lease_token, lease_expires_at, fence_version, version, created_by, created_at, updated_at, correlation_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, NULL, NULL, NULL, NULL, NULL, NULL, 0, ?12, ?13, ?14, ?15, ?16)",
+        let mut stored = job.clone();
+        let media_type = job.contract_media_type();
+        if media_type.is_some() {
+            let run_no = allocate_contract_run(&mut connection, job).await?;
+            stored
+                .bind_contract_run_no(run_no)
+                .map_err(|_| ProcessingRepositoryError::Failed)?;
+        }
+        sqlx::query(
+            "INSERT INTO document_processing_jobs (id, tenant_id, document_id, document_revision_id, content_revision, request_key, status, current_step, attempt_count, max_attempts, next_attempt_at, cancel_requested_at, failure_code, failure_message, lease_owner, lease_token, lease_expires_at, fence_version, version, created_by, created_at, updated_at, correlation_id, contract_profile, contract_media_type, contract_run_no) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, NULL, NULL, NULL, NULL, NULL, NULL, 0, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
         )
         .bind(job.id().to_string())
         .bind(job.tenant_id().to_string())
@@ -844,13 +936,12 @@ impl ProcessingJobCommandPort for SqliteProcessingStore {
         .bind(job.created_at().to_rfc3339())
         .bind(job.updated_at().to_rfc3339())
         .bind(job.correlation_id().map(str::to_owned))
+        .bind(media_type.map(|_| CONTRACT_FIELDS_V1))
+        .bind(media_type.map(ContractMediaType::as_str))
+        .bind(stored.contract_run_no())
         .execute(&mut *connection)
-        .await;
-        if let Err(error) = result {
-            let mapped_error = map_sql_error(error);
-            rollback(&mut connection).await?;
-            return Err(mapped_error);
-        }
+        .await
+        .map_err(map_sql_error)?;
         insert_steps(&mut connection, job).await?;
         sqlx::query(
             "INSERT INTO outbox_events (event_id, event_type, tenant_id, aggregate_id, aggregate_type, payload, schema_version, occurred_at, published) VALUES (?1, 'document.processing.requested.v1', ?2, ?3, 'document_processing_job', ?4, 'v1', ?5, 0)",
@@ -871,11 +962,18 @@ impl ProcessingJobCommandPort for SqliteProcessingStore {
         .execute(&mut *connection)
         .await
         .map_err(map_sql_error)?;
-        sqlx::query("COMMIT")
-            .execute(&mut *connection)
-            .await
-            .map_err(map_sql_error)?;
-        Ok(job.clone())
+        if media_type.is_some() {
+            insert_processing_audit(
+                &mut connection,
+                &stored,
+                "requested",
+                Some(job.created_by()),
+                serde_json::json!({"revision_id": job.document_revision_id(), "content_revision": job.document_content_revision(), "run_no": stored.contract_run_no()}),
+                job.created_at(),
+            ).await?;
+        }
+        connection.commit().await.map_err(map_sql_error)?;
+        Ok(stored)
     }
 
     async fn load(
@@ -958,7 +1056,7 @@ impl ProcessingJobClaimPort for SqliteProcessingStore {
             .await
             .map_err(map_sql_error)?;
         let row = sqlx::query_as::<_, JobRow>(
-            "SELECT id, tenant_id, document_id, document_revision_id, content_revision, request_key, status, current_step, attempt_count, max_attempts, next_attempt_at, cancel_requested_at, failure_code, failure_message, lease_owner, lease_token, lease_expires_at, fence_version, version, created_by, created_at, updated_at, correlation_id FROM document_processing_jobs WHERE status = 'queued' AND cancel_requested_at IS NULL AND next_attempt_at <= ?1 AND (lease_expires_at IS NULL OR lease_expires_at <= ?1) ORDER BY created_at, id LIMIT 1",
+            "SELECT id, tenant_id, document_id, document_revision_id, content_revision, request_key, status, current_step, attempt_count, max_attempts, next_attempt_at, cancel_requested_at, failure_code, failure_message, lease_owner, lease_token, lease_expires_at, fence_version, version, created_by, created_at, updated_at, correlation_id, contract_profile, contract_media_type, contract_run_no FROM document_processing_jobs WHERE status = 'queued' AND cancel_requested_at IS NULL AND next_attempt_at <= ?1 AND (lease_expires_at IS NULL OR lease_expires_at <= ?1) ORDER BY created_at, id LIMIT 1",
         )
         .bind(now.to_rfc3339())
         .fetch_optional(&mut *connection)
@@ -1033,7 +1131,7 @@ impl ProcessingJobClaimPort for SqliteProcessingStore {
     async fn reclaim_expired(&self, now: DateTime<Utc>) -> Result<u64, ProcessingRepositoryError> {
         let mut connection = self.pool.acquire().await.map_err(map_sql_error)?;
         let rows = sqlx::query_as::<_, JobRow>(
-            "SELECT id, tenant_id, document_id, document_revision_id, content_revision, request_key, status, current_step, attempt_count, max_attempts, next_attempt_at, cancel_requested_at, failure_code, failure_message, lease_owner, lease_token, lease_expires_at, fence_version, version, created_by, created_at, updated_at, correlation_id FROM document_processing_jobs WHERE lease_expires_at IS NOT NULL AND lease_expires_at <= ?1",
+            "SELECT id, tenant_id, document_id, document_revision_id, content_revision, request_key, status, current_step, attempt_count, max_attempts, next_attempt_at, cancel_requested_at, failure_code, failure_message, lease_owner, lease_token, lease_expires_at, fence_version, version, created_by, created_at, updated_at, correlation_id, contract_profile, contract_media_type, contract_run_no FROM document_processing_jobs WHERE lease_expires_at IS NOT NULL AND lease_expires_at <= ?1",
         )
         .bind(now.to_rfc3339())
         .fetch_all(&mut *connection)
@@ -1057,14 +1155,48 @@ impl ProcessingJobClaimPort for SqliteProcessingStore {
 
 #[async_trait]
 impl ProcessingJobQuery for SqliteProcessingStore {
+    async fn contract_text_checkpoint(
+        &self,
+        tenant_id: Uuid,
+        job_id: Uuid,
+        attempt: i32,
+    ) -> Result<Option<TextCheckpoint>, ProcessingRepositoryError> {
+        let body: Option<String> = sqlx::query_scalar(
+            "SELECT checkpoint_json FROM document_processing_steps
+             WHERE tenant_id=?1 AND job_id=?2 AND attempt_number=?3 AND step_kind='extract_text'
+                 AND status='succeeded' AND checkpoint_json IS NOT NULL",
+        )
+        .bind(tenant_id.to_string())
+        .bind(job_id.to_string())
+        .bind(attempt)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sql_error)?;
+        body.as_deref()
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(|_| ProcessingRepositoryError::Failed)
+    }
+
     async fn status_counts(
         &self,
         tenant_id: Uuid,
     ) -> Result<ProcessingJobStatusCounts, ProcessingRepositoryError> {
+        self.status_counts_scoped(tenant_id, &ProcessingReadScope::default())
+            .await
+    }
+
+    async fn status_counts_scoped(
+        &self,
+        tenant_id: Uuid,
+        scope: &ProcessingReadScope,
+    ) -> Result<ProcessingJobStatusCounts, ProcessingRepositoryError> {
         let rows = sqlx::query_as::<_, (String, i64)>(
-            "SELECT status, COUNT(*) FROM document_processing_jobs WHERE tenant_id = ?1 GROUP BY status",
+            "SELECT status, COUNT(*) FROM document_processing_jobs WHERE tenant_id = ?1 AND ((contract_run_no IS NULL AND document_id NOT IN (SELECT value FROM json_each(?2))) OR document_id IN (SELECT value FROM json_each(?3))) GROUP BY status",
         )
         .bind(tenant_id.to_string())
+        .bind(serde_json::to_string(&scope.protected_documents).map_err(|_| ProcessingRepositoryError::Failed)?)
+        .bind(serde_json::to_string(&scope.visible_managed_documents).map_err(|_| ProcessingRepositoryError::Failed)?)
         .fetch_all(&self.pool)
         .await
         .map_err(map_sql_error)?;
@@ -1089,15 +1221,26 @@ impl ProcessingJobQuery for SqliteProcessingStore {
         &self,
         request: ProcessingJobListRequest,
     ) -> Result<ProcessingJobPage, ProcessingRepositoryError> {
+        self.list_scoped(request, &ProcessingReadScope::default())
+            .await
+    }
+
+    async fn list_scoped(
+        &self,
+        request: ProcessingJobListRequest,
+        scope: &ProcessingReadScope,
+    ) -> Result<ProcessingJobPage, ProcessingRepositoryError> {
         let limit = request.limit.clamp(1, 100);
         let rows = sqlx::query_as::<_, (String, String)>(
-            "SELECT id, created_at FROM document_processing_jobs WHERE tenant_id = ?1 AND (?2 IS NULL OR document_id = ?2) AND (?3 IS NULL OR (created_at < ?3 OR (created_at = ?3 AND id < ?4))) ORDER BY created_at DESC, id DESC LIMIT ?5",
+            "SELECT id, created_at FROM document_processing_jobs WHERE tenant_id = ?1 AND (?2 IS NULL OR document_id = ?2) AND (?3 IS NULL OR (created_at < ?3 OR (created_at = ?3 AND id < ?4))) AND ((contract_run_no IS NULL AND document_id NOT IN (SELECT value FROM json_each(?6))) OR document_id IN (SELECT value FROM json_each(?7))) ORDER BY created_at DESC, id DESC LIMIT ?5",
         )
         .bind(request.tenant_id.to_string())
         .bind(request.document_id.map(|id| id.to_string()))
         .bind(request.cursor.map(|cursor| cursor.created_at.to_rfc3339()))
         .bind(request.cursor.map(|cursor| cursor.id.to_string()))
         .bind(i64::from(limit) + 1)
+        .bind(serde_json::to_string(&scope.protected_documents).map_err(|_| ProcessingRepositoryError::Failed)?)
+        .bind(serde_json::to_string(&scope.visible_managed_documents).map_err(|_| ProcessingRepositoryError::Failed)?)
         .fetch_all(&self.pool)
         .await
         .map_err(map_sql_error)?;
@@ -1156,11 +1299,13 @@ impl ProcessingJobQuery for SqliteProcessingStore {
         } else {
             None
         };
-        Ok(Some(ProcessingJobDetail {
+        ProcessingJobDetail {
             job,
             candidate,
             review,
-        }))
+        }
+        .bind_contract_candidate_source()
+        .map(Some)
     }
 
     async fn list_for_document(
@@ -1626,7 +1771,7 @@ impl AiTaskPort for SqliteProcessingStore {
     }
 }
 
-const JOB_COLUMNS: &str = "id, tenant_id, document_id, document_revision_id, content_revision, request_key, status, current_step, attempt_count, max_attempts, next_attempt_at, cancel_requested_at, failure_code, failure_message, lease_owner, lease_token, lease_expires_at, fence_version, version, created_by, created_at, updated_at, correlation_id";
+const JOB_COLUMNS: &str = "id, tenant_id, document_id, document_revision_id, content_revision, request_key, status, current_step, attempt_count, max_attempts, next_attempt_at, cancel_requested_at, failure_code, failure_message, lease_owner, lease_token, lease_expires_at, fence_version, version, created_by, created_at, updated_at, correlation_id, contract_profile, contract_media_type, contract_run_no";
 
 struct ImmediateSqliteConnection {
     inner: PoolConnection<Sqlite>,

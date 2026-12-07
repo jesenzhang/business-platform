@@ -337,11 +337,10 @@ impl Engine {
                 role_grants: true,
             };
         }
-        Candidate::Allowed(PolicyDecision::allow_binding(
-            binding.binding_id(),
-            key,
-            binding.scope().clone(),
-        ))
+        let mut decision =
+            PolicyDecision::allow_binding(binding.binding_id(), key, binding.scope().clone());
+        decision.valid_until = binding.expires_at();
+        Candidate::Allowed(decision)
     }
 
     /// Scope matching against the trusted resource target. Organization

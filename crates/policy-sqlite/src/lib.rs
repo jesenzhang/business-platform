@@ -48,6 +48,10 @@ pub async fn run_migrations(pool: &SqlitePool) -> Result<(), sqlx::Error> {
             2_i64,
             include_str!("../migrations/002_contract_permissions.sql"),
         ),
+        (
+            3_i64,
+            include_str!("../migrations/003_authority_versions.sql"),
+        ),
     ];
     let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
     sqlx::query(
@@ -1360,6 +1364,14 @@ impl PolicyCommandPort for SqlitePolicyStore {
 
 #[async_trait]
 impl PolicyQueryPort for SqlitePolicyStore {
+    async fn authority_versions(&self, tenant_id: Uuid) -> Result<(i64, i64), PolicyStoreError> {
+        sqlx::query_as("SELECT COALESCE((SELECT version FROM policy_authority WHERE scope=?1),0), COALESCE((SELECT version FROM policy_authority WHERE scope='system'),0)")
+        .bind(tenant_id.to_string())
+        .fetch_one(&self.pool)
+        .await
+        .map_err(map_sqlx_error)
+    }
+
     async fn get_permission(
         &self,
         key: &PermissionKey,

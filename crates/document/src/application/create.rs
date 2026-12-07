@@ -77,6 +77,74 @@ impl CreateDocumentMetadata {
         command: CreateDocumentCommand,
         created_at: DateTime<Utc>,
     ) -> Result<CreateDocumentResult, CreateDocumentError> {
+        let pending = Self::pending(document_id, None, command, created_at)?;
+        self.unit_of_work
+            .execute(pending)
+            .await
+            .map_err(map_port_error)
+    }
+
+    /// Create an immutable contract-managed source with its verified initial checksum.
+    pub async fn execute_managed(
+        &self,
+        document_id: Uuid,
+        contract_id: Uuid,
+        command: CreateDocumentCommand,
+    ) -> Result<CreateDocumentResult, CreateDocumentError> {
+        let pending = Self::managed_pending(document_id, contract_id, command)?;
+        self.unit_of_work
+            .execute(pending)
+            .await
+            .map_err(map_port_error)
+    }
+
+    /// Register the immutable source identity before external object storage is written.
+    pub async fn reserve_managed(
+        &self,
+        document_id: Uuid,
+        contract_id: Uuid,
+        command: CreateDocumentCommand,
+    ) -> Result<(), CreateDocumentError> {
+        let pending = Self::managed_pending(document_id, contract_id, command)?;
+        self.unit_of_work
+            .reserve_managed(pending)
+            .await
+            .map_err(map_port_error)
+    }
+
+    /// Read an existing unexpired managed receipt without creating a new source.
+    pub async fn replay_managed(
+        &self,
+        document_id: Uuid,
+        contract_id: Uuid,
+        command: CreateDocumentCommand,
+    ) -> Result<Option<CreateDocumentResult>, CreateDocumentError> {
+        let pending = Self::managed_pending(document_id, contract_id, command)?;
+        self.unit_of_work
+            .replay_managed(pending)
+            .await
+            .map_err(map_port_error)
+    }
+
+    fn managed_pending(
+        document_id: Uuid,
+        contract_id: Uuid,
+        command: CreateDocumentCommand,
+    ) -> Result<PersistNewDocument, CreateDocumentError> {
+        if command.sha256.is_none() || command.revision_id.is_none() {
+            return Err(CreateDocumentError::Validation(
+                "managed documents require an explicit revision and checksum".to_owned(),
+            ));
+        }
+        Self::pending(Some(document_id), Some(contract_id), command, Utc::now())
+    }
+
+    fn pending(
+        document_id: Option<Uuid>,
+        contract_id: Option<Uuid>,
+        command: CreateDocumentCommand,
+        created_at: DateTime<Utc>,
+    ) -> Result<PersistNewDocument, CreateDocumentError> {
         let idempotency_key = command.idempotency_key.trim();
         if idempotency_key.is_empty() || idempotency_key.len() > 255 {
             return Err(CreateDocumentError::Validation(
@@ -84,8 +152,8 @@ impl CreateDocumentMetadata {
             ));
         }
 
-        let fingerprint = request_fingerprint(&command);
-        let document = match document_id {
+        let fingerprint = request_fingerprint(&command, contract_id);
+        let mut document = match document_id {
             Some(document_id) => match command.revision_id {
                 Some(revision_id) => DocumentMetadata::create_with_revision_id_at(
                     document_id,
@@ -131,33 +199,41 @@ impl CreateDocumentMetadata {
             },
         }
         .map_err(|error| map_domain_error(&error))?;
+        if let Some(contract_id) = contract_id {
+            document
+                .bind_managed_contract(contract_id)
+                .map_err(|error| map_domain_error(&error))?;
+        }
 
-        self.unit_of_work
-            .execute(PersistNewDocument {
-                document,
-                idempotency_key: idempotency_key.to_string(),
-                request_fingerprint: fingerprint,
-                fingerprint_version: REQUEST_FINGERPRINT_VERSION,
-                initial_revision_sha256: command.sha256,
-            })
-            .await
-            .map_err(map_port_error)
+        Ok(PersistNewDocument {
+            document,
+            idempotency_key: idempotency_key.to_string(),
+            request_fingerprint: fingerprint,
+            fingerprint_version: REQUEST_FINGERPRINT_VERSION,
+            initial_revision_sha256: command.sha256,
+        })
     }
 }
 
-fn request_fingerprint(command: &CreateDocumentCommand) -> String {
+fn request_fingerprint(command: &CreateDocumentCommand, contract_id: Option<Uuid>) -> String {
     let mut hasher = Sha256::new();
     hasher.update(b"document-create-fingerprint:v1\0");
+    if let Some(contract_id) = contract_id {
+        hasher.update(b"contract-managed\0");
+        hasher.update(contract_id.as_bytes());
+    }
     hasher.update(command.tenant_id.as_bytes());
     hasher.update(command.user_id.as_bytes());
     update_string(&mut hasher, &command.original_filename);
     update_string(&mut hasher, &command.content_type);
-    update_string(&mut hasher, &command.object_key);
-    match command.revision_id {
-        None => hasher.update([0]),
-        Some(revision_id) => {
-            hasher.update([1]);
-            hasher.update(revision_id.as_bytes());
+    if contract_id.is_none() {
+        update_string(&mut hasher, &command.object_key);
+        match command.revision_id {
+            None => hasher.update([0]),
+            Some(revision_id) => {
+                hasher.update([1]);
+                hasher.update(revision_id.as_bytes());
+            }
         }
     }
     match command.size_bytes {
@@ -295,9 +371,12 @@ mod tests {
         };
 
         assert_ne!(
-            request_fingerprint(&command),
-            request_fingerprint(&zero_sized)
+            request_fingerprint(&command, None),
+            request_fingerprint(&zero_sized, None)
         );
-        assert_eq!(request_fingerprint(&command), request_fingerprint(&command));
+        assert_eq!(
+            request_fingerprint(&command, None),
+            request_fingerprint(&command, None)
+        );
     }
 }

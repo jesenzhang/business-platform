@@ -287,6 +287,11 @@ pub trait PolicyCommandPort: Send + Sync {
 /// extends to system roles).
 #[async_trait]
 pub trait PolicyQueryPort: Send + Sync {
+    /// Monotone versions for tenant policy and the platform permission catalog.
+    async fn authority_versions(&self, _tenant_id: Uuid) -> Result<(i64, i64), PolicyStoreError> {
+        Err(PolicyStoreError::Unavailable)
+    }
+
     /// The permission catalog entry for a key (decision fail-closed gate).
     async fn get_permission(
         &self,

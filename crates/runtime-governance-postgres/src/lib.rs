@@ -197,11 +197,7 @@ impl ProcessingIntegrityQuery for PostgresGovernanceStore {
         &self,
         scope: &IntegrityScanScope,
     ) -> Result<Vec<ProcessingIntegritySnapshot>, IntegrityError> {
-        let resource_id = scope
-            .resource_id
-            .as_deref()
-            .map(|id| Uuid::parse_str(id).map_err(|_| IntegrityError::InvalidFinding))
-            .transpose()?;
+        let resource_id = scope.processing_job_id()?;
         let rows = sqlx::query_as::<_, ProcessingJobRow>(
             "SELECT j.id, j.tenant_id, j.status, j.attempt_count AS job_attempt_count, j.current_step, j.content_revision, (SELECT CASE WHEN c.payload->>'content_revision' ~ '^[0-9]+$' THEN (c.payload->>'content_revision')::bigint ELSE NULL END FROM document_extraction_candidates c WHERE c.tenant_id=j.tenant_id AND c.job_id=j.id LIMIT 1) AS candidate_content_revision, EXISTS (SELECT 1 FROM document_extraction_candidates c WHERE c.tenant_id=j.tenant_id AND c.job_id=j.id) AS has_candidate, EXISTS (SELECT 1 FROM document_extraction_reviews r JOIN document_extraction_candidates c ON c.id=r.candidate_id AND c.tenant_id=r.tenant_id WHERE r.tenant_id=j.tenant_id AND c.job_id=j.id) AS has_review, (SELECT r.decision FROM document_extraction_reviews r JOIN document_extraction_candidates c ON c.id=r.candidate_id AND c.tenant_id=r.tenant_id WHERE r.tenant_id=j.tenant_id AND c.job_id=j.id LIMIT 1) AS review_decision, EXISTS (SELECT 1 FROM document_ai_tasks a WHERE a.tenant_id=j.tenant_id AND a.job_id=j.id AND a.status IN ('queued','running','retry_scheduled')) AS has_active_ai_task, EXISTS (SELECT 1 FROM document_ai_tasks a WHERE a.tenant_id=j.tenant_id AND a.job_id=j.id AND a.status='succeeded' AND NOT EXISTS (SELECT 1 FROM document_extraction_candidates c WHERE c.tenant_id=j.tenant_id AND c.job_id=j.id)) AS has_succeeded_ai_without_candidate, (j.lease_owner IS NOT NULL OR j.lease_token IS NOT NULL) AS terminal_has_lease, CASE WHEN EXISTS (SELECT 1 FROM document_processing_steps s WHERE s.tenant_id=j.tenant_id AND s.job_id=j.id AND s.step_kind='extract_text' AND s.status='succeeded') THEN CASE WHEN EXISTS (SELECT 1 FROM document_processing_steps s WHERE s.tenant_id=j.tenant_id AND s.job_id=j.id AND s.step_kind='extract_text' AND s.status='succeeded' AND s.checkpoint_json->>'text_artifact_reference' IS NOT NULL AND s.checkpoint_json->>'text_artifact_reference' <> '') THEN 'present' ELSE 'missing' END ELSE 'unknown' END AS text_artifact_state FROM document_processing_jobs j WHERE ($1::uuid IS NULL OR j.tenant_id=$1) AND ($2::uuid IS NULL OR j.id=$2)",
         )
@@ -486,10 +482,20 @@ impl IntegrityQueryPort for PostgresGovernanceStore {
         tenant_id: Option<Uuid>,
         limit: u16,
     ) -> Result<Vec<IntegrityScanRun>, IntegrityError> {
+        self.scan_window(tenant_id, None, limit).await
+    }
+
+    async fn scan_window(
+        &self,
+        tenant_id: Option<Uuid>,
+        before: Option<Uuid>,
+        limit: u16,
+    ) -> Result<Vec<IntegrityScanRun>, IntegrityError> {
         let rows = sqlx::query_as::<_, ScanRunRow>(
-            "SELECT id,tenant_id,scope,status,started_at,finished_at,rule_count,finding_count,failure_code,created_by FROM data_integrity_scan_runs WHERE ($1::uuid IS NULL OR tenant_id=$1) ORDER BY created_at DESC,id DESC LIMIT $2",
+            "SELECT id,tenant_id,scope,status,started_at,finished_at,rule_count,finding_count,failure_code,created_by FROM data_integrity_scan_runs WHERE ($1::uuid IS NULL OR tenant_id=$1) AND ($2::uuid IS NULL OR (created_at,id) < (SELECT created_at,id FROM data_integrity_scan_runs WHERE id=$2 AND ($1::uuid IS NULL OR tenant_id=$1))) ORDER BY created_at DESC,id DESC LIMIT $3",
         )
         .bind(tenant_id)
+        .bind(before)
         .bind(i64::from(limit.clamp(1, 200)))
         .fetch_all(&self.pool)
         .await
@@ -503,14 +509,29 @@ impl IntegrityQueryPort for PostgresGovernanceStore {
         status: Option<FindingStatus>,
         limit: u16,
     ) -> Result<Vec<IntegrityFinding>, IntegrityError> {
+        self.finding_window(tenant_id, status, false, None, limit)
+            .await
+    }
+
+    async fn finding_window(
+        &self,
+        tenant_id: Uuid,
+        status: Option<FindingStatus>,
+        unresolved_only: bool,
+        before: Option<(DateTime<Utc>, Uuid)>,
+        limit: u16,
+    ) -> Result<Vec<IntegrityFinding>, IntegrityError> {
         if tenant_id.is_nil() {
             return Err(IntegrityError::InvalidFinding);
         }
         let rows = sqlx::query_as::<_, FindingRow>(
-            "SELECT id,tenant_id,rule_id,rule_version,bounded_context,resource_type,resource_id,severity,fingerprint,detected_state,expected_state,status,repairability,first_detected_at,last_detected_at,occurrence_count,resolved_at,resolution_reason,reopened_at,reopen_count,previous_resolution,version FROM data_integrity_findings WHERE tenant_id=$1 AND ($2::text IS NULL OR status=$2) ORDER BY last_detected_at DESC,id DESC LIMIT $3",
+            "SELECT id,tenant_id,rule_id,rule_version,bounded_context,resource_type,resource_id,severity,fingerprint,detected_state,expected_state,status,repairability,first_detected_at,last_detected_at,occurrence_count,resolved_at,resolution_reason,reopened_at,reopen_count,previous_resolution,version FROM data_integrity_findings WHERE tenant_id=$1 AND ($2::text IS NULL OR status=$2) AND (NOT $3 OR status NOT IN ('repaired','ignored','false_positive')) AND ($4::timestamptz IS NULL OR (last_detected_at,id) < ($4,$5)) ORDER BY last_detected_at DESC,id DESC LIMIT $6",
         )
         .bind(tenant_id)
-        .bind(status.map(|value| format!("{value:?}").to_lowercase()))
+        .bind(status.map(data_integrity::finding_status_name))
+        .bind(unresolved_only)
+        .bind(before.map(|key| key.0))
+        .bind(before.map(|key| key.1))
         .bind(i64::from(limit.clamp(1, 200)))
         .fetch_all(&self.pool)
         .await

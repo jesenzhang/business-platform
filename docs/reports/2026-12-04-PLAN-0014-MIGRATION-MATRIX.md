@@ -45,6 +45,16 @@ A1–A4 是有边界的修复候选，每项从最新主干建独立提交并按
 
 在真实 PostgreSQL 上，主干可写入含纳秒的事件，数据库回读时截断至微秒，原链哈希校验失败。候选 `ffce5427f4959161ef1acef10018624682b38726` 的三个 PostgreSQL 写入点统一在计算哈希前采用数据库精度。真实 PostgreSQL 原负例转绿，五个审计单测和固定树 `d30dd34b2f78677647df553dc43d63fc681b0c7a` 的独立复审通过。SQLite 的历史签名、重新载入和迁移保持原字节。[Draft PR #28](https://github.com/jesenzhang/business-platform/pull/28) 的[候选 CI 47335015324](https://github.com/jesenzhang/business-platform/actions/runs/47335015324) 十项全部通过。S3 复用这个范围有限的修复，交付分支的独立移植提交为 `1a1a753`。
 
+### 2026-12-07 执行增量
+
+| 候选 | 独立验证 | 处置 |
+| --- | --- | --- |
+| A1 `2aa4d5cbbe7ba2f757319dfe8c042243e73a58e6` | Draft PR #26 的固定候选 CI 十项通过 | 交付分支以 `ab2d035` 移植同一修复，供 S4 受管上传复用。主干集成待独立处置。 |
+| A3 固定树 `520045bb55ee853df2e228dda22cbedaff6a8285`，基于 A2 `ffce5427f4959161ef1acef10018624682b38726` | 独立复审 PASS。真实 PostgreSQL 与 SQLite 各 5 项通过，验证 Running/AI 取消的用户意图、System 异步终态及 PostgreSQL 封链。定向严格 Clippy 与 Architecture Fitness 通过。 | 保留有界候选及旧证据。真实 PostgreSQL 失败注入、AI 与人工取消的竞争锁序、进程崩溃恢复及候选 CI 为 NOT RUN。独立关闭后再评估迁移，S4 无整分支依赖。 |
+| A4 固定树 `860009293414195738c280523d6dadfa0b6a401f` | 独立复审 PASS。回归先证实 `put_stream` 的 tracing 含 bucket，再验证只记录 `content_length`，修复版 1 项通过。 | S4 受管上传复用同一对象存储写路径，候选中移植本项窄补丁。真实 MinIO 验收、独立完整 CI 与无调用者的 presign 契约为 NOT RUN。 |
+
+R2 准入保持 BLOCKED，关闭条件见下文。各历史 PR 和分支继续保留。
+
 ## PR #20 CI 与冲突关闭条件
 
 [CI 44480044968](https://github.com/jesenzhang/business-platform/actions/runs/44480044968) 在 PR head `86316de` 上为 8/10。失败日志已通过 GitHub Actions job API 查验。
@@ -61,6 +71,8 @@ A1–A4 是有边界的修复候选，每项从最新主干建独立提交并按
 ## PostgreSQL R2 准入与复验
 
 主干使用 `runtime-migration` 嵌入平面 catalog，`019_identity_authorization_foundation.sql` 同时承载三个上下文。候选先明确 host 依赖与可独立安装的边界。Wave 5B 目录和静态证明可作为 G-203 的一部分，真实单模块冷安装需要单独的最小依赖与模块自有初始化 catalog。现有库物理隔离另走 ADR 与运维审批。
+
+2026-12-07 独立复核固定主干 `00c0ab5` 与 PR #20 `86316de`。主干已有模块声明和稳定标识编译器，发布身份验证和发布工具尚缺。B1 可先提取纯 `verify_release_identity` 与公开契约摘要校验，B2 的本地发布工具随后接受可复建工件和仓库外独立 consumer 验证。PR #20 的 `catalog-check` 只做离线验证，Identity 与 Policy 目录均只有元数据和空摘要清单。两个固定树的运行时都使用平面目录。真实 PostgreSQL 独立安装、升级和恢复依赖明确的 host 边界、owner SQL 和带 ledger 的执行、校验路径，当前复验为 NOT RUN。上述准入事项与 S4 独立。 [发布身份校验](https://github.com/jesenzhang/business-platform/blob/86316de2bc57fa43e5703770cf5db3a57832bd43/crates/business-application-compiler/src/lib.rs#L1408) [离线目录检查](https://github.com/jesenzhang/business-platform/blob/86316de2bc57fa43e5703770cf5db3a57832bd43/tools/module-release-tool/src/main.rs#L18) [主干运行时目录](https://github.com/jesenzhang/business-platform/blob/00c0ab53f2d4439a67bc86d998de5f5541262124/crates/runtime-migration/src/lib.rs#L6)
 
 | 验收路径 | 关闭条件 | 本次状态 |
 | --- | --- | --- |

@@ -1243,6 +1243,14 @@ impl PolicyCommandPort for PostgresPolicyStore {
 
 #[async_trait]
 impl PolicyQueryPort for PostgresPolicyStore {
+    async fn authority_versions(&self, tenant_id: Uuid) -> Result<(i64, i64), PolicyStoreError> {
+        sqlx::query_as("SELECT COALESCE((SELECT version FROM policy_authority WHERE scope=$1),0), COALESCE((SELECT version FROM policy_authority WHERE scope='system'),0)")
+        .bind(tenant_id.to_string())
+        .fetch_one(&self.pool)
+        .await
+        .map_err(map_sqlx_error)
+    }
+
     async fn get_permission(
         &self,
         key: &PermissionKey,

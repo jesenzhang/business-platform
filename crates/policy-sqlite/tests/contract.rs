@@ -172,6 +172,10 @@ async fn sqlite_policy_upgrades_both_historical_checkout_formats(
                 (
                     2,
                     include_bytes!("../migrations/002_contract_permissions.sql").to_vec()
+                ),
+                (
+                    3,
+                    include_bytes!("../migrations/003_authority_versions.sql").to_vec()
                 )
             ]
         );

@@ -941,6 +941,7 @@ async fn confirm_caps_commit_at_credential_expiry_and_audits_safe_references() -
         }),
         expected_version: 2,
         version_no: 1,
+        document_id: Some(source.document_id().get()),
         revision_id: Some(source.revision_id().get()),
         content_revision: Some(source.content_revision()),
         candidate: Some(candidate),

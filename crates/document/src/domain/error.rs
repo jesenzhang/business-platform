@@ -77,6 +77,12 @@ pub enum DocumentDomainError {
     #[error("document purge is not allowed before retention expires")]
     PurgeRetentionNotReleased,
 
+    #[error("document management reference is invalid")]
+    InvalidManagementReference,
+
+    #[error("document cannot be moved to trash because it is referenced")]
+    DeletionReferenced,
+
     #[error("document purge is blocked by a business reference")]
     PurgeReferenced,
 

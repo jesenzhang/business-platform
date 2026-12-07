@@ -219,6 +219,7 @@ async fn apply_effect(tx: &mut WriteTransaction, effect: &Effect) -> Result<Audi
             preparation: original,
             expected_version: previous_version,
             version_no: contract.current().number(),
+            document_id: source.map(|value| value.document_id().get()),
             revision_id: source.map(|value| value.revision_id().get()),
             content_revision: source.map(DocumentRevisionRef::content_revision),
             candidate: candidate.map(AcceptedReview::candidate),
@@ -389,6 +390,7 @@ fn build_audit(
     let details = json!({
         "expected_version": context.expected_version,
         "version_no": context.version_no,
+        "document_id": context.document_id,
         "revision_id": context.revision_id,
         "content_revision": context.content_revision,
         "candidate": context.candidate,

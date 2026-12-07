@@ -72,6 +72,8 @@ PR #25 十项 CI 全部通过后，以匹配独立评审的 head SHA 合入。�
 
 关闭条件为补齐 66 处处置到测试的映射、验证动态 SQL 理由和输入来源、SQLx 两 crate 同版本、SQLite 单写事务的具名门禁与负例。补齐性能基准或取得明确延期接受之后，交独立 reviewer 复核固定候选 SHA，再迁入 archive。此项与 PLAN-0017 独立推进。本次 S0 未在本地重跑该历史实现的基础设施测试。
 
+2026-12-07 更新。静态候选 `67a2b6a0cf9de4ce3bedbfd62dd27bfd0cf744a8`（树 `0cfed22a64073a8e40f05f7d8f996f73890ab776`）已提交到本地独立分支 `codex/plan-0018-archive-closure`。覆盖 66 处历史代码、三项具名门禁及解析器回归。独立复审的两轮缺陷由 worker 修复，最终固定树的全源码静态扫描及正反例 **PASS**。历史性能同条件对比与具名缺失分支的直接运行证据仍为 **NOT RUN**，归档 **BLOCKED**。
+
 ## 附录：远端快照
 
 `git ls-remote --heads origin`：

@@ -10,6 +10,8 @@ pub enum ProcessingDomainError {
     InvalidContentRevision,
     #[error("document revision identity must not be nil")]
     InvalidDocumentRevision,
+    #[error("contract extraction profile or run identity is invalid")]
+    InvalidContractRun,
     #[error("request key must not be empty")]
     EmptyRequestKey,
     #[error("max attempts must be at least one")]

@@ -3,7 +3,7 @@
 
 use std::{collections::BTreeMap, sync::Arc};
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use contract::application::{
     ActionKind, Error, Operation, ReadScope, ReplayAccess, RequestIdentity, Target,
 };
@@ -26,7 +26,7 @@ pub struct ContractPolicy {
 #[derive(Clone)]
 pub struct ContractServices {
     pub store: contract_persistence::SqlContractStore,
-    pub policy: ContractPolicy,
+    pub authority: crate::contract_authority::ContractAuthority,
 }
 
 impl ContractPolicy {
@@ -43,6 +43,17 @@ impl ContractPolicy {
         operation: Operation,
         access: ReplayAccess,
     ) -> Result<(), Error> {
+        self.valid_until(request, operation, access)
+            .await
+            .map(|_| ())
+    }
+
+    pub(crate) async fn valid_until(
+        &self,
+        request: &RequestIdentity,
+        operation: Operation,
+        access: ReplayAccess,
+    ) -> Result<Option<DateTime<Utc>>, Error> {
         let ctx = context(request)?;
         match access {
             ReplayAccess::Create {
@@ -73,16 +84,68 @@ impl ContractPolicy {
                 document_id,
                 ..
             } => {
-                self.check_contract(&ctx, operation, target).await?;
-                let source = ResourceTarget {
-                    kind: Some("document".to_owned()),
-                    resource_id: Some(document_id),
-                    org_unit_id: Some(target.organization_unit_id),
-                };
-                self.require(&ctx, "document.read", &source, Error::NotFound)
+                self.document_access_until(&ctx, operation, target, document_id)
                     .await
             }
         }
+    }
+
+    pub(crate) async fn check_managed_document(
+        &self,
+        request: &RequestIdentity,
+        operation: Operation,
+        target: Target,
+        document_id: Uuid,
+    ) -> Result<(), Error> {
+        self.document_access_until(&context(request)?, operation, target, document_id)
+            .await
+            .map(|_| ())
+    }
+
+    async fn document_access_until(
+        &self,
+        ctx: &AuthorizationContext,
+        operation: Operation,
+        target: Target,
+        document_id: Uuid,
+    ) -> Result<Option<DateTime<Utc>>, Error> {
+        let contract = self.check_contract(ctx, operation, target).await?;
+        let source = ResourceTarget {
+            kind: Some("document".to_owned()),
+            resource_id: Some(document_id),
+            org_unit_id: Some(target.organization_unit_id),
+        };
+        let document = self
+            .require(ctx, "document.read", &source, Error::NotFound)
+            .await?;
+        Ok([contract, document].into_iter().flatten().min())
+    }
+
+    pub(crate) async fn check_managed_review(
+        &self,
+        request: &RequestIdentity,
+        target: Target,
+        document_id: Uuid,
+    ) -> Result<(), Error> {
+        let ctx = context(request)?;
+        self.check_contract(&ctx, Operation::Read, target).await?;
+        let contract = ResourceTarget {
+            kind: Some("contract".to_owned()),
+            resource_id: Some(target.contract_id),
+            org_unit_id: Some(target.organization_unit_id),
+        };
+        let document = ResourceTarget {
+            kind: Some("document".to_owned()),
+            resource_id: Some(document_id),
+            org_unit_id: Some(target.organization_unit_id),
+        };
+        self.require(&ctx, "document.read", &document, Error::NotFound)
+            .await?;
+        self.require(&ctx, "contract.review", &contract, Error::Forbidden)
+            .await?;
+        self.require(&ctx, "document.review", &document, Error::Forbidden)
+            .await?;
+        Ok(())
     }
 
     async fn check_contract(
@@ -90,7 +153,7 @@ impl ContractPolicy {
         ctx: &AuthorizationContext,
         operation: Operation,
         target: Target,
-    ) -> Result<(), Error> {
+    ) -> Result<Option<DateTime<Utc>>, Error> {
         if ctx.tenant_id != target.tenant_id || operation == Operation::Create {
             return Err(Error::NotFound);
         }
@@ -99,10 +162,11 @@ impl ContractPolicy {
             resource_id: Some(target.contract_id),
             org_unit_id: Some(target.organization_unit_id),
         };
-        self.require(ctx, "contract.read", &resource, Error::NotFound)
+        let read_until = self
+            .require(ctx, "contract.read", &resource, Error::NotFound)
             .await?;
         let requested = match operation {
-            Operation::Read => return Ok(()),
+            Operation::Read => return Ok(read_until),
             Operation::Link
             | Operation::Update
             | Operation::Prepare(ActionKind::Apply)
@@ -112,8 +176,10 @@ impl ContractPolicy {
             }
             Operation::Create => return Err(Error::NotFound),
         };
-        self.require(ctx, requested, &resource, Error::Forbidden)
-            .await
+        let write_until = self
+            .require(ctx, requested, &resource, Error::Forbidden)
+            .await?;
+        Ok([read_until, write_until].into_iter().flatten().min())
     }
 
     async fn require(
@@ -122,7 +188,7 @@ impl ContractPolicy {
         key: &str,
         resource: &ResourceTarget,
         denied: Error,
-    ) -> Result<(), Error> {
+    ) -> Result<Option<DateTime<Utc>>, Error> {
         let decision = self
             .authorize
             .check(ctx, key, Some(resource))
@@ -132,7 +198,7 @@ impl ContractPolicy {
             return Err(Error::Unavailable);
         }
         if decision.allowed {
-            Ok(())
+            Ok(decision.valid_until)
         } else {
             Err(denied)
         }
@@ -186,6 +252,31 @@ impl ContractPolicy {
         }
         expand_organization_scope(&mut scope, &units, subtree_roots);
         Ok(scope)
+    }
+
+    /// Unfiltered governance summaries require authority over both managed resource types.
+    pub(crate) async fn can_read_all_managed_sources(
+        &self,
+        request: &RequestIdentity,
+    ) -> Result<bool, Error> {
+        let ctx = context(request)?;
+        for (permission, resource_type) in
+            [("contract.read", "contract"), ("document.read", "document")]
+        {
+            let grants = self
+                .authorize
+                .granted_scopes(&ctx, permission, resource_type)
+                .await
+                .map_err(|_| Error::Unavailable)?;
+            if !grants.iter().any(|scope| match scope {
+                ResourceScope::Tenant => true,
+                ResourceScope::ResourceType { kind } => kind == resource_type,
+                _ => false,
+            }) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 }
 

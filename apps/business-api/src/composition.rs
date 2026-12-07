@@ -58,6 +58,8 @@ type PersistenceAdapters = (
     GovernanceServices,
     AccessAdapters,
     contract_persistence::SqlContractStore,
+    Arc<dyn document::query::ManagedDocumentQuery>,
+    Arc<dyn document_processing::ports::ContractRunQuery>,
 );
 
 /// Raw identity/policy/organization ports for the platform-authorization
@@ -112,6 +114,8 @@ pub async fn build_app(config: &BusinessApiConfig) -> anyhow::Result<axum::Route
         governance,
         access_adapters,
         contract_store,
+        managed_documents,
+        contract_runs,
     ): PersistenceAdapters = match config.database.backend {
         DatabaseBackend::Postgres => {
             let pool = sqlx::postgres::PgPoolOptions::new()
@@ -154,6 +158,9 @@ pub async fn build_app(config: &BusinessApiConfig) -> anyhow::Result<axum::Route
             let processing_store = Arc::new(
                 document_processing_postgres::PostgresProcessingStore::new(pool.clone()),
             );
+            let document_detail = Arc::new(document_postgres::PostgresDocumentDetailQuery::new(
+                pool.clone(),
+            ));
             let governance_store = Arc::new(
                 runtime_governance_postgres::PostgresGovernanceStore::new(pool.clone()),
             );
@@ -171,9 +178,7 @@ pub async fn build_app(config: &BusinessApiConfig) -> anyhow::Result<axum::Route
                 Arc::new(document_postgres::PostgresCreateDocumentUnitOfWork::new(
                     pool.clone(),
                 )),
-                Arc::new(document_postgres::PostgresDocumentDetailQuery::new(
-                    pool.clone(),
-                )),
+                document_detail.clone(),
                 Arc::new(document_postgres::PostgresDocumentListQuery::new(
                     pool.clone(),
                 )),
@@ -181,7 +186,7 @@ pub async fn build_app(config: &BusinessApiConfig) -> anyhow::Result<axum::Route
                 processing_store.clone(),
                 processing_store.clone(),
                 processing_store.clone(),
-                processing_store,
+                processing_store.clone(),
                 GovernanceServices {
                     scans: scanner,
                     integrity_queries: governance_store.clone(),
@@ -192,6 +197,8 @@ pub async fn build_app(config: &BusinessApiConfig) -> anyhow::Result<axum::Route
                 },
                 access,
                 contract_persistence::SqlContractStore::postgres(pool),
+                document_detail,
+                processing_store,
             )
         }
         DatabaseBackend::Sqlite => {
@@ -231,6 +238,9 @@ pub async fn build_app(config: &BusinessApiConfig) -> anyhow::Result<axum::Route
             let processing_store = Arc::new(
                 document_processing_sqlite::SqliteProcessingStore::new(pool.clone()),
             );
+            let document_detail = Arc::new(document_sqlite::SqliteDocumentDetailQuery::new(
+                pool.clone(),
+            ));
             let governance_store = Arc::new(runtime_governance_sqlite::SqliteGovernanceStore::new(
                 pool.clone(),
             ));
@@ -245,18 +255,18 @@ pub async fn build_app(config: &BusinessApiConfig) -> anyhow::Result<axum::Route
                 ),
             );
             (
-                Arc::new(document_sqlite::SqliteCreateDocumentUnitOfWork::new(
-                    pool.clone(),
-                )),
-                Arc::new(document_sqlite::SqliteDocumentDetailQuery::new(
-                    pool.clone(),
-                )),
+                Arc::new(
+                    document_sqlite::SqliteCreateDocumentUnitOfWork::with_unified_audit(
+                        pool.clone(),
+                    ),
+                ),
+                document_detail.clone(),
                 Arc::new(document_sqlite::SqliteDocumentListQuery::new(pool.clone())),
                 Arc::new(SqliteReadinessProbe::new(pool.clone())),
                 processing_store.clone(),
                 processing_store.clone(),
                 processing_store.clone(),
-                processing_store,
+                processing_store.clone(),
                 GovernanceServices {
                     scans: scanner,
                     integrity_queries: governance_store.clone(),
@@ -267,6 +277,8 @@ pub async fn build_app(config: &BusinessApiConfig) -> anyhow::Result<axum::Route
                 },
                 access,
                 contract_persistence::SqlContractStore::sqlite(pool),
+                document_detail,
+                processing_store,
             )
         }
     };
@@ -293,10 +305,21 @@ pub async fn build_app(config: &BusinessApiConfig) -> anyhow::Result<axum::Route
     };
     let contract_services = crate::contract_policy::ContractServices {
         store: contract_store,
-        policy: crate::contract_policy::ContractPolicy::new(
-            Arc::clone(&access_services.authorize),
-            Arc::clone(&access_adapters.org_query),
-        ),
+        authority: crate::contract_authority::ContractAuthority {
+            policy: crate::contract_policy::ContractPolicy::new(
+                Arc::clone(&access_services.authorize),
+                Arc::clone(&access_adapters.org_query),
+            ),
+            documents: managed_documents,
+            runs: contract_runs,
+            jobs: Arc::clone(&processing_queries),
+            storage: Arc::clone(&storage),
+            iam: crate::contract_authority::IamAuthorities {
+                identity: Arc::clone(&access_adapters.identity_query),
+                organization: Arc::clone(&access_adapters.org_query),
+                policy: Arc::clone(&access_adapters.policy_query),
+            },
+        },
     };
     tracing::info!(
         compat_enabled = access_services.compat_enabled,

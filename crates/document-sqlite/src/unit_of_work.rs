@@ -7,7 +7,8 @@ use document::domain::{
 };
 use document::domain::{DocumentRepository, RepositoryError};
 use document::ports::{
-    ApplicationPortError, CreateDocumentResult, CreateDocumentUnitOfWork, PersistNewDocument,
+    ApplicationPortError, CreateDocumentResult, CreateDocumentUnitOfWork, ExpiredManagedUpload,
+    ManagedUploadCleanupPort, PersistNewDocument,
 };
 use sqlx::{SqliteConnection, SqlitePool};
 use uuid::Uuid;
@@ -15,6 +16,7 @@ use uuid::Uuid;
 pub struct SqliteCreateDocumentUnitOfWork {
     pool: SqlitePool,
     deterministic_event_time: Option<DateTime<Utc>>,
+    unified_audit: bool,
 }
 
 impl SqliteCreateDocumentUnitOfWork {
@@ -23,6 +25,16 @@ impl SqliteCreateDocumentUnitOfWork {
         Self {
             pool,
             deterministic_event_time: None,
+            unified_audit: false,
+        }
+    }
+
+    /// Use the installed platform audit catalog in the composed API.
+    #[must_use]
+    pub fn with_unified_audit(pool: SqlitePool) -> Self {
+        Self {
+            unified_audit: true,
+            ..Self::new(pool)
         }
     }
 
@@ -33,6 +45,7 @@ impl SqliteCreateDocumentUnitOfWork {
         Self {
             pool,
             deterministic_event_time: Some(event_time),
+            unified_audit: false,
         }
     }
 
@@ -182,6 +195,7 @@ impl SqliteCreateDocumentUnitOfWork {
 struct ExistingCreateRow {
     request_fingerprint: String,
     fingerprint_version: i64,
+    expired: bool,
     id: String,
     tenant_id: String,
     original_filename: String,
@@ -197,6 +211,7 @@ struct ExistingCreateRow {
     created_by: String,
     created_at: String,
     updated_at: String,
+    managed_contract_id: Option<String>,
 }
 
 #[async_trait]
@@ -208,27 +223,154 @@ impl CreateDocumentUnitOfWork for SqliteCreateDocumentUnitOfWork {
         // BEGIN IMMEDIATE obtains the database writer reservation before the
         // idempotency read. This protects retries across independent adapter
         // instances, not merely calls sharing one Rust object.
-        let mut connection = self.pool.acquire().await.map_err(map_error)?;
-        sqlx::query("BEGIN IMMEDIATE")
-            .execute(&mut *connection)
+        let mut connection = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(map_error)?;
-        let result =
-            execute_in_transaction(&mut connection, command, self.deterministic_event_time).await;
-        match result {
-            Ok(result) => {
-                sqlx::query("COMMIT")
-                    .execute(&mut *connection)
-                    .await
-                    .map_err(map_error)?;
-                Ok(result)
-            }
-            Err(error) => {
-                rollback(&mut connection).await?;
-                Err(error)
-            }
-        }
+        let result = execute_in_transaction(
+            &mut connection,
+            command,
+            self.deterministic_event_time,
+            self.unified_audit,
+        )
+        .await?;
+        connection.commit().await.map_err(map_error)?;
+        Ok(result)
     }
+
+    async fn reserve_managed(
+        &self,
+        command: PersistNewDocument,
+    ) -> Result<(), ApplicationPortError> {
+        let document = &command.document;
+        let contract_id = document
+            .managed_contract_id()
+            .ok_or(ApplicationPortError::Failed)?;
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(map_error)?;
+        let written = sqlx::query(
+            "INSERT INTO document_managed_upload_reservations
+                (tenant_id, document_id, revision_id, contract_id, request_fingerprint, expires_at, cleanup_after)
+             SELECT ?1, ?2, ?3, ?4, ?5, unixepoch() + 900, unixepoch() + 900
+             WHERE NOT EXISTS (SELECT 1 FROM documents WHERE id = ?2)
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(document.tenant_id().to_string())
+        .bind(document.id().to_string())
+        .bind(document.current_revision_id().to_string())
+        .bind(contract_id.to_string())
+        .bind(command.request_fingerprint)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_error)?;
+        if written.rows_affected() != 1 {
+            return Err(ApplicationPortError::Failed);
+        }
+        tx.commit().await.map_err(map_error)
+    }
+
+    async fn replay_managed(
+        &self,
+        command: PersistNewDocument,
+    ) -> Result<Option<CreateDocumentResult>, ApplicationPortError> {
+        if command.document.managed_contract_id().is_none() {
+            return Err(ApplicationPortError::Failed);
+        }
+        let mut connection = self.pool.acquire().await.map_err(map_error)?;
+        read_receipt(&mut connection, &command, false).await
+    }
+}
+
+#[async_trait]
+impl ManagedUploadCleanupPort for SqliteCreateDocumentUnitOfWork {
+    async fn claim_expired_upload(
+        &self,
+    ) -> Result<Option<ExpiredManagedUpload>, ApplicationPortError> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(map_error)?;
+        let row = sqlx::query_as::<_, (String, String, String)>(
+            "UPDATE document_managed_upload_reservations SET cleanup_after = unixepoch() + 60
+             WHERE document_id = (
+                SELECT pending.document_id
+                FROM document_managed_upload_reservations AS pending
+                WHERE pending.expires_at <= unixepoch() AND pending.cleanup_after <= unixepoch()
+                    AND NOT EXISTS (SELECT 1 FROM documents WHERE documents.id = pending.document_id)
+                ORDER BY pending.cleanup_after, pending.document_id LIMIT 1
+             ) RETURNING tenant_id, document_id, revision_id",
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_error)?;
+        tx.commit().await.map_err(map_error)?;
+        let parse_id =
+            |value: &str| Uuid::parse_str(value).map_err(|_| ApplicationPortError::Failed);
+        row.map(|(tenant_id, document_id, revision_id)| {
+            Ok(ExpiredManagedUpload {
+                tenant_id: parse_id(&tenant_id)?,
+                document_id: parse_id(&document_id)?,
+                revision_id: parse_id(&revision_id)?,
+            })
+        })
+        .transpose()
+    }
+
+    async fn complete_expired_upload(
+        &self,
+        attempt: ExpiredManagedUpload,
+    ) -> Result<(), ApplicationPortError> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(map_error)?;
+        sqlx::query(
+            "DELETE FROM document_managed_upload_reservations
+             WHERE tenant_id = ?1 AND document_id = ?2 AND revision_id = ?3
+               AND expires_at <= unixepoch()
+               AND NOT EXISTS (SELECT 1 FROM documents WHERE documents.id = document_managed_upload_reservations.document_id)",
+        )
+        .bind(attempt.tenant_id.to_string())
+        .bind(attempt.document_id.to_string())
+        .bind(attempt.revision_id.to_string())
+        .execute(&mut *tx)
+        .await
+        .map_err(map_error)?;
+        tx.commit().await.map_err(map_error)
+    }
+}
+
+async fn consume_upload_reservation(
+    connection: &mut SqliteConnection,
+    command: &PersistNewDocument,
+) -> Result<(), ApplicationPortError> {
+    let document = &command.document;
+    let Some(contract_id) = document.managed_contract_id() else {
+        return Ok(());
+    };
+    let consumed = sqlx::query(
+        "DELETE FROM document_managed_upload_reservations
+         WHERE tenant_id = ?1 AND document_id = ?2 AND revision_id = ?3
+           AND contract_id = ?4 AND request_fingerprint = ?5 AND expires_at > unixepoch()",
+    )
+    .bind(document.tenant_id().to_string())
+    .bind(document.id().to_string())
+    .bind(document.current_revision_id().to_string())
+    .bind(contract_id.to_string())
+    .bind(&command.request_fingerprint)
+    .execute(connection)
+    .await
+    .map_err(map_error)?;
+    if consumed.rows_affected() != 1 {
+        return Err(ApplicationPortError::Failed);
+    }
+    Ok(())
 }
 
 #[derive(sqlx::FromRow)]
@@ -248,6 +390,7 @@ struct RepositoryDocumentRow {
     created_by: String,
     created_at: String,
     updated_at: String,
+    managed_contract_id: Option<String>,
 }
 
 impl RepositoryDocumentRow {
@@ -260,7 +403,7 @@ impl RepositoryDocumentRow {
         let deletion_state =
             document::domain::DocumentDeletionState::try_from(self.deletion_state.as_str())
                 .unwrap_or_else(|_| DocumentMetadata::legacy_states(status).1);
-        DocumentMetadata::rehydrate(RehydrateDocumentMetadata {
+        let mut document = DocumentMetadata::rehydrate(RehydrateDocumentMetadata {
             id: Uuid::parse_str(&self.id).map_err(|_| RepositoryError::Failed)?,
             tenant_id: Uuid::parse_str(&self.tenant_id).map_err(|_| RepositoryError::Failed)?,
             original_filename: self.original_filename,
@@ -286,7 +429,14 @@ impl RepositoryDocumentRow {
             created_at: parse_timestamp(&self.created_at).map_err(|_| RepositoryError::Failed)?,
             updated_at: parse_timestamp(&self.updated_at).map_err(|_| RepositoryError::Failed)?,
         })
-        .map_err(|_| RepositoryError::Failed)
+        .map_err(|_| RepositoryError::Failed)?;
+        if let Some(contract_id) = self.managed_contract_id {
+            let contract_id = Uuid::parse_str(&contract_id).map_err(|_| RepositoryError::Failed)?;
+            document
+                .bind_managed_contract(contract_id)
+                .map_err(|_| RepositoryError::Failed)?;
+        }
+        Ok(document)
     }
 }
 
@@ -298,7 +448,7 @@ impl DocumentRepository for SqliteCreateDocumentUnitOfWork {
         document_id: Uuid,
     ) -> Result<Option<DocumentMetadata>, RepositoryError> {
         sqlx::query_as::<_, RepositoryDocumentRow>(
-            "SELECT id, tenant_id, original_filename, content_type, object_key, status, version, content_revision, current_revision_id, deletion_state, pre_trash_lifecycle, size_bytes, created_by, created_at, updated_at FROM documents WHERE tenant_id = ?1 AND id = ?2",
+            "SELECT id, tenant_id, original_filename, content_type, object_key, status, version, content_revision, current_revision_id, deletion_state, pre_trash_lifecycle, size_bytes, created_by, created_at, updated_at, managed_contract_id FROM documents WHERE tenant_id = ?1 AND id = ?2",
         )
         .bind(tenant_id.to_string())
         .bind(document_id.to_string())
@@ -381,19 +531,67 @@ async fn execute_in_transaction(
     connection: &mut SqliteConnection,
     command: PersistNewDocument,
     deterministic_event_time: Option<DateTime<Utc>>,
+    unified_audit: bool,
 ) -> Result<CreateDocumentResult, ApplicationPortError> {
+    if let Some(replay) = read_receipt(connection, &command, true).await? {
+        return Ok(replay);
+    }
+    consume_upload_reservation(connection, &command).await?;
+    insert_document(connection, &command).await?;
+    let initial_revision = command
+        .document
+        .initial_revision_with_sha256(command.initial_revision_sha256.as_deref())
+        .map_err(|_| ApplicationPortError::Failed)?;
+    insert_revision(connection, &initial_revision).await?;
+    set_current_revision(connection, &command.document).await?;
+    insert_audit(
+        connection,
+        &command,
+        deterministic_event_time,
+        unified_audit,
+    )
+    .await?;
+    insert_outbox(connection, &command, deterministic_event_time).await?;
+    sqlx::query("INSERT INTO document_idempotency (tenant_id, idempotency_key, request_fingerprint, fingerprint_version, document_id) VALUES (?1, ?2, ?3, ?4, ?5)")
+            .bind(command.document.tenant_id().to_string()).bind(&command.idempotency_key)
+            .bind(&command.request_fingerprint).bind(command.fingerprint_version)
+            .bind(command.document.id().to_string()).execute(&mut *connection).await.map_err(map_error)?;
+    Ok(CreateDocumentResult {
+        document: command.document,
+        replayed: false,
+    })
+}
+
+async fn read_receipt(
+    connection: &mut SqliteConnection,
+    command: &PersistNewDocument,
+    replace_expired: bool,
+) -> Result<Option<CreateDocumentResult>, ApplicationPortError> {
     let existing = sqlx::query_as::<_, ExistingCreateRow>(
-            "SELECT i.request_fingerprint, i.fingerprint_version, d.id, d.tenant_id, d.original_filename, d.content_type, d.object_key, d.status, d.version, d.content_revision, d.current_revision_id, d.deletion_state, d.pre_trash_lifecycle, d.size_bytes, d.created_by, d.created_at, d.updated_at FROM document_idempotency i JOIN documents d ON d.id = i.document_id AND d.tenant_id = i.tenant_id WHERE i.tenant_id = ?1 AND i.idempotency_key = ?2",
+            "SELECT i.request_fingerprint, i.fingerprint_version, julianday(d.created_at) <= julianday('now','-1 day') AS expired, d.id, d.tenant_id, d.original_filename, d.content_type, d.object_key, d.status, d.version, d.content_revision, d.current_revision_id, d.deletion_state, d.pre_trash_lifecycle, d.size_bytes, d.created_by, d.created_at, d.updated_at, d.managed_contract_id FROM document_idempotency i JOIN documents d ON d.id = i.document_id AND d.tenant_id = i.tenant_id WHERE i.tenant_id = ?1 AND i.idempotency_key = ?2",
         )
         .bind(command.document.tenant_id().to_string())
         .bind(&command.idempotency_key)
         .fetch_optional(&mut *connection)
         .await
-        .map_err(|error| {
-            eprintln!("document idempotency read failed: {error:?}");
-            map_error(error)
-        })?;
+        .map_err(map_error)?;
     if let Some(existing) = existing {
+        if existing.expired
+            && existing.managed_contract_id.is_some()
+            && command.document.managed_contract_id().is_some()
+        {
+            if replace_expired {
+                sqlx::query(
+                    "DELETE FROM document_idempotency WHERE tenant_id=?1 AND idempotency_key=?2",
+                )
+                .bind(command.document.tenant_id().to_string())
+                .bind(&command.idempotency_key)
+                .execute(connection)
+                .await
+                .map_err(map_error)?;
+            }
+            return Ok(None);
+        }
         if existing.request_fingerprint != command.request_fingerprint
             || existing.fingerprint_version != i64::from(command.fingerprint_version)
         {
@@ -408,7 +606,7 @@ async fn execute_in_transaction(
         let deletion_state =
             document::domain::DocumentDeletionState::try_from(existing.deletion_state.as_str())
                 .unwrap_or_else(|_| DocumentMetadata::legacy_states(status).1);
-        let document = DocumentMetadata::rehydrate(RehydrateDocumentMetadata {
+        let mut document = DocumentMetadata::rehydrate(RehydrateDocumentMetadata {
             id: Uuid::parse_str(&existing.id).map_err(|_| ApplicationPortError::Failed)?,
             tenant_id: Uuid::parse_str(&existing.tenant_id)
                 .map_err(|_| ApplicationPortError::Failed)?,
@@ -437,32 +635,24 @@ async fn execute_in_transaction(
             updated_at: parse_timestamp(&existing.updated_at)?,
         })
         .map_err(|_| ApplicationPortError::Failed)?;
-        if document.tenant_id() != command.document.tenant_id() {
+        if let Some(contract_id) = existing.managed_contract_id {
+            let contract_id =
+                Uuid::parse_str(&contract_id).map_err(|_| ApplicationPortError::Failed)?;
+            document
+                .bind_managed_contract(contract_id)
+                .map_err(|_| ApplicationPortError::Failed)?;
+        }
+        if document.tenant_id() != command.document.tenant_id()
+            || document.managed_contract_id() != command.document.managed_contract_id()
+        {
             return Err(ApplicationPortError::Failed);
         }
-        return Ok(CreateDocumentResult {
+        return Ok(Some(CreateDocumentResult {
             document,
             replayed: true,
-        });
+        }));
     }
-
-    insert_document(connection, &command).await?;
-    let initial_revision = command
-        .document
-        .initial_revision_with_sha256(command.initial_revision_sha256.as_deref())
-        .map_err(|_| ApplicationPortError::Failed)?;
-    insert_revision(connection, &initial_revision).await?;
-    set_current_revision(connection, &command.document).await?;
-    insert_audit(connection, &command, deterministic_event_time).await?;
-    insert_outbox(connection, &command, deterministic_event_time).await?;
-    sqlx::query("INSERT INTO document_idempotency (tenant_id, idempotency_key, request_fingerprint, fingerprint_version, document_id) VALUES (?1, ?2, ?3, ?4, ?5)")
-            .bind(command.document.tenant_id().to_string()).bind(&command.idempotency_key)
-            .bind(&command.request_fingerprint).bind(command.fingerprint_version)
-            .bind(command.document.id().to_string()).execute(&mut *connection).await.map_err(map_error)?;
-    Ok(CreateDocumentResult {
-        document: command.document,
-        replayed: false,
-    })
+    Ok(None)
 }
 
 async fn insert_document(
@@ -470,7 +660,7 @@ async fn insert_document(
     command: &PersistNewDocument,
 ) -> Result<(), ApplicationPortError> {
     let document = &command.document;
-    sqlx::query("INSERT INTO documents (id, tenant_id, original_filename, content_type, object_key, status, version, content_revision, current_revision_id, deletion_state, pre_trash_lifecycle, size_bytes, created_by, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)")
+    sqlx::query("INSERT INTO documents (id, tenant_id, original_filename, content_type, object_key, status, version, content_revision, current_revision_id, deletion_state, pre_trash_lifecycle, size_bytes, created_by, created_at, updated_at, managed_contract_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)")
         .bind(document.id().to_string()).bind(document.tenant_id().to_string())
         .bind(document.original_filename()).bind(document.content_type()).bind(document.object_key())
         .bind(document.status().as_str()).bind(document.version())
@@ -478,7 +668,9 @@ async fn insert_document(
         .bind(document.deletion_state().as_str()).bind(document.lifecycle_state().as_str())
         .bind(document.size_bytes())
         .bind(document.created_by().to_string()).bind(document.created_at().to_rfc3339())
-        .bind(document.updated_at().to_rfc3339()).execute(&mut *tx).await.map_err(map_error)?;
+        .bind(document.updated_at().to_rfc3339())
+        .bind(document.managed_contract_id().map(|id| id.to_string()))
+        .execute(&mut *tx).await.map_err(map_error)?;
     Ok(())
 }
 
@@ -553,6 +745,7 @@ async fn insert_audit(
     tx: &mut SqliteConnection,
     command: &PersistNewDocument,
     deterministic_event_time: Option<DateTime<Utc>>,
+    unified_audit: bool,
 ) -> Result<(), ApplicationPortError> {
     let document = &command.document;
     let (event_id, operation_id, occurred_at) = match deterministic_event_time {
@@ -562,6 +755,15 @@ async fn insert_audit(
     let action = AuditAction::new("document.created").map_err(|_| ApplicationPortError::Failed)?;
     let resource = AuditResource::new("document", document.id().to_string())
         .map_err(|_| ApplicationPortError::Failed)?;
+    let details = if let Some(contract_id) = document.managed_contract_id() {
+        serde_json::json!({"contract_id": contract_id, "content_revision": 1})
+    } else {
+        serde_json::json!({
+            "original_filename": document.original_filename(),
+            "content_type": document.content_type(),
+            "content_revision": document.content_revision().value(),
+        })
+    };
     let event = AuditEvent::new(
         event_id,
         document.tenant_id(),
@@ -581,15 +783,16 @@ async fn insert_audit(
         None,
         None,
         vec!["content_type".to_string(), "original_filename".to_string()],
-        serde_json::json!({
-            "original_filename": document.original_filename(),
-            "content_type": document.content_type(),
-            "content_revision": document.content_revision().value(),
-        }),
+        details,
         "audit.v1",
         occurred_at,
     )
     .map_err(|_| ApplicationPortError::Failed)?;
+    if unified_audit {
+        return audit_sqlite::append_sqlite_in_transaction(tx, &event)
+            .await
+            .map_err(|_| ApplicationPortError::Failed);
+    }
     let previous = sqlx::query_scalar::<_, Option<String>>(
         "SELECT record_hash FROM audit_events WHERE tenant_id=?1 ORDER BY occurred_at DESC,id DESC LIMIT 1",
     )
@@ -630,13 +833,23 @@ async fn insert_outbox(
     deterministic_event_time: Option<DateTime<Utc>>,
 ) -> Result<(), ApplicationPortError> {
     let document = &command.document;
-    let payload = serde_json::json!({"document_id": document.id(), "original_filename": document.original_filename()});
+    let (event_type, payload) = if let Some(contract_id) = document.managed_contract_id() {
+        (
+            "document.contract-source.created.v1",
+            serde_json::json!({"document_id": document.id(), "contract_id": contract_id, "revision_id": document.current_revision_id()}),
+        )
+    } else {
+        (
+            "document.created",
+            serde_json::json!({"document_id": document.id(), "original_filename": document.original_filename()}),
+        )
+    };
     let (event_id, occurred_at) = match deterministic_event_time {
         Some(event_time) => (document.id(), event_time),
         None => (Uuid::now_v7(), Utc::now()),
     };
-    sqlx::query("INSERT INTO outbox_events (event_id, event_type, tenant_id, aggregate_id, aggregate_type, payload, schema_version, occurred_at) VALUES (?1, 'document.created', ?2, ?3, 'document', ?4, 'v1', ?5)")
-        .bind(event_id.to_string()).bind(document.tenant_id().to_string())
+    sqlx::query("INSERT INTO outbox_events (event_id, event_type, tenant_id, aggregate_id, aggregate_type, payload, schema_version, occurred_at) VALUES (?1, ?2, ?3, ?4, 'document', ?5, 'v1', ?6)")
+        .bind(event_id.to_string()).bind(event_type).bind(document.tenant_id().to_string())
         .bind(document.id().to_string()).bind(payload.to_string()).bind(occurred_at.to_rfc3339())
         .execute(&mut *tx).await.map_err(map_error)?;
     Ok(())
@@ -650,16 +863,6 @@ fn map_error(error: sqlx::Error) -> ApplicationPortError {
         }
         _ => ApplicationPortError::Failed,
     }
-}
-
-async fn rollback(
-    connection: &mut sqlx::pool::PoolConnection<sqlx::Sqlite>,
-) -> Result<(), ApplicationPortError> {
-    sqlx::query("ROLLBACK")
-        .execute(&mut **connection)
-        .await
-        .map(|_| ())
-        .map_err(map_error)
 }
 
 fn parse_timestamp(value: &str) -> Result<DateTime<Utc>, ApplicationPortError> {

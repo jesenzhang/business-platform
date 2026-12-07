@@ -1587,6 +1587,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "audit",
+ "audit-sqlite",
  "chrono",
  "document",
  "document-persistence-contracts",
@@ -2946,6 +2947,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "tracing-subscriber",
  "uuid",
 ]
 

@@ -149,6 +149,7 @@ async fn revision_one_uow_commits_fixed_pipeline_and_review_atomically() {
         .extract(ExtractionRequest {
             tenant_id: tenant,
             job_id: job.id(),
+            profile: document_processing::FieldExtractionProfile::DocumentGenericV1,
             content_revision: 1,
             content_type: "text/plain".to_string(),
             text: "Title\nbody".to_string(),

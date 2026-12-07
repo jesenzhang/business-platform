@@ -8,6 +8,8 @@ pub mod application;
 pub mod domain;
 pub mod ports;
 
+pub use domain::contract_profile;
+
 pub use application::{
     FixedPipelineRunner, PipelineRunResult, ProcessingSource, ReviewCandidateCommand,
 };
@@ -15,11 +17,11 @@ pub use application::{
 pub use domain::{
     extract_text_artifact, ArtifactKind, CandidateEvidence, CandidateEvidenceSource,
     CandidatePayload, CandidateReview, DeterministicLocalExtractor, DocumentFieldExtractor,
-    Evidence, ExtractionCandidate, ExtractionError, ExtractionRequest, FixedPipeline, JobVersion,
-    ProcessingArtifact, ProcessingArtifactError, ProcessingDomainError, ProcessingEvent,
-    ProcessingEventEnvelope, ProcessingFailureKind, ProcessingJob, ProcessingJobStatus,
-    ProcessingRun, ProcessingRunStatus, ProcessingStepKind, ProcessingStepStatus, ReviewDecision,
-    ReviewError, TextArtifact, TextCheckpoint,
+    Evidence, ExtractionCandidate, ExtractionError, ExtractionRequest, FieldExtractionProfile,
+    FixedPipeline, JobVersion, ProcessingArtifact, ProcessingArtifactError, ProcessingDomainError,
+    ProcessingEvent, ProcessingEventEnvelope, ProcessingFailureKind, ProcessingJob,
+    ProcessingJobStatus, ProcessingRun, ProcessingRunStatus, ProcessingStepKind,
+    ProcessingStepStatus, ReviewDecision, ReviewError, TextArtifact, TextCheckpoint,
 };
 pub use ports::{
     CandidateQuery, ClassifiedProcessingFailure, CompleteAiTaskCommand, ExecutionFence,

@@ -211,35 +211,31 @@ async fn run_sqlite_status(database_url: &str) -> anyhow::Result<()> {
         Err(error) if is_processing_missing_migration_table(&error) => Vec::new(),
         Err(error) => return Err(error.into()),
     };
-    if processing_versions.is_empty() {
-        println!("  [pending] 1..2 document_processing");
-    } else {
-        for migration in document_processing_sqlite::MIGRATOR.iter() {
-            let state = if processing_versions.contains(&migration.version) {
-                "applied"
-            } else {
-                "pending"
-            };
-            println!(
-                "  [{state}] {} {}",
-                migration.version, migration.description
-            );
-        }
+    for migration in document_processing_sqlite::MIGRATOR.iter() {
+        let state = if processing_versions.contains(&migration.version) {
+            "applied"
+        } else {
+            "pending"
+        };
+        println!(
+            "  [{state}] {} {}",
+            migration.version, migration.description
+        );
     }
     for (label, ledger, latest, query) in [
         (
             "Identity",
             "identity_migrations",
-            1,
+            2,
             "SELECT version FROM identity_migrations ORDER BY version",
         ),
         (
             "Organization",
             "organization_migrations",
-            1,
+            2,
             "SELECT version FROM organization_migrations ORDER BY version",
         ),
-        ("Policy", "policy_migrations", 2, POLICY_MIGRATION_VERSIONS),
+        ("Policy", "policy_migrations", 3, POLICY_MIGRATION_VERSIONS),
         (
             "Contract",
             "contract_migrations",
