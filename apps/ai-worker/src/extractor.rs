@@ -596,6 +596,20 @@ mod tests {
         assert!(error.to_string().contains("unsupported AI provider api"));
     }
 
+    fn real_smoke_extractor() -> Result<ModelBackedExtractor, Box<dyn std::error::Error>> {
+        let base_url = std::env::var("AI_SMOKE_BASE_URL")
+            .map_err(|_| "set AI_SMOKE_BASE_URL to run the real provider smoke")?;
+        let model = std::env::var("AI_SMOKE_MODEL").unwrap_or_else(|_| "qwen3_vl".to_string());
+        let api_key = std::env::var("AI_SMOKE_API_KEY").unwrap_or_else(|_| "dummy".to_string());
+        let mut config = provider_config(&base_url, true);
+        config.model = model;
+        config.api_key = Some(Secret::new(api_key));
+        // Reasoning-style deployments spend output budget before emitting JSON.
+        config.max_output_tokens = Some(4096);
+        ModelBackedExtractor::from_config(&config)
+            .map_err(|_| "real smoke provider configuration could not be built".into())
+    }
+
     /// PLAN-0012 T2.5 manual smoke against a real OpenAI-compatible endpoint.
     ///
     /// Ignored by default because it requires a reachable model endpoint. Run
@@ -612,20 +626,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires a reachable intranet model provider; run manually with --ignored"]
     async fn real_provider_smoke_extracts_candidate() -> Result<(), Box<dyn std::error::Error>> {
-        let base_url = std::env::var("AI_SMOKE_BASE_URL")
-            .map_err(|_| "set AI_SMOKE_BASE_URL to run the real provider smoke")?;
-        let model = std::env::var("AI_SMOKE_MODEL").unwrap_or_else(|_| "qwen3_vl".to_string());
-        let api_key = std::env::var("AI_SMOKE_API_KEY").unwrap_or_else(|_| "dummy".to_string());
-        let mut config = provider_config(&base_url, true);
-        config.model = model;
-        config.api_key = Some(Secret::new(api_key));
-        // Reasoning-style deployments (e.g. qwen3 served via vLLM) spend output
-        // budget on hidden reasoning before emitting the final JSON; keep the
-        // budget generous so the answer is not truncated to an empty payload.
-        config.max_output_tokens = Some(4096);
-        let Ok(extractor) = ModelBackedExtractor::from_config(&config) else {
-            unreachable!("smoke config must build");
-        };
+        let extractor = real_smoke_extractor()?;
         let sample = "MEMORANDUM\n\nTo: All staff\nFrom: Operations\nDate: 2026-08-29\n\
 Subject: Quarterly facility maintenance window\n\nThe data center will undergo \
 power maintenance from 2026-09-05 to 2026-09-06. Services may be degraded.\n";
@@ -642,6 +643,59 @@ power maintenance from 2026-09-05 to 2026-09-06. Services may be degraded.\n";
             candidate.payload.warnings.len(),
         );
         assert!(!candidate.payload.document_type.trim().is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires an authorized live OpenAI-compatible endpoint and explicit --ignored"]
+    async fn real_provider_smoke_extracts_verified_contract(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let extractor = real_smoke_extractor()?;
+        let fixtures = [
+            (
+                include_str!("../../../docs/plans/current/contract-v1-fixtures/txt-valid.txt"),
+                "text/plain",
+                "Facility Inspection Agreement",
+                [1, 2, 3, 4],
+            ),
+            (
+                include_str!("../../../docs/plans/current/contract-v1-fixtures/markdown-valid.md"),
+                "text/markdown",
+                "Equipment Lease Agreement",
+                [1, 2, 3, 4],
+            ),
+            (
+                include_str!("../../../docs/plans/current/contract-v1-fixtures/json-valid.json"),
+                "application/json",
+                "Maintenance Services Agreement",
+                [2, 3, 4, 5],
+            ),
+        ];
+        for (source, mime, title, lines) in fixtures {
+            let text = source.replace("\r\n", "\n");
+            let mut input = request(&text);
+            input.content_type = mime.to_owned();
+            input.profile = FieldExtractionProfile::ContractFieldsV1;
+            let candidate = extractor
+                .extract(input)
+                .await
+                .map_err(|error| format!("{mime} contract extraction failed: {error:?}"))?;
+            assert_eq!(candidate.payload.title.as_deref(), Some(title), "{mime}");
+            for (field, line) in ["title", "amount", "effective_on", "expires_on"]
+                .into_iter()
+                .zip(lines)
+            {
+                assert!(
+                    candidate.evidence.iter().any(|entry| {
+                        entry.field == field
+                            && entry.source.content_revision == 1
+                            && entry.source.line_start <= line
+                            && entry.source.line_end >= line
+                    }),
+                    "{mime} missing verified evidence for {field} at line {line}",
+                );
+            }
+        }
         Ok(())
     }
 }
