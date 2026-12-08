@@ -65,6 +65,8 @@ Contract 在本地事务中按 `expected_version` 做 CAS，并在条件更新�
 
 治理扫描的可选资源类型固定为 `processing_job`。按 Job 扫描时先解析并授权实际 Job 范围，历史扫描按旧适配器实际查询到的 Job 范围显示。返回租户范围扫描与审计链验证结果还要求调用者持有覆盖整个租户的 Contract 和 Document 读取权限。权限判定独立于租户里是否已存在受管合同文档。
 
+已授权读取的受管 DI Job 增量返回 `contract_run`，包含 `run_no`、持久化 `review_decision`（可空）和本运行的 `apply_eligible`。控件按精确 `revision_id` 与最大序号选择当前候选。普通 Job 省略整个字段。该投影只反映该运行的审阅资格，Apply 仍对最新运行、证据、资源授权与聚合版本执行正式重检。
+
 ## Application 与 HTTP v1
 
 路径均在 `/api/v1`，REST 采用现有成功/错误封套和可信上下文。租户及操作者无法被请求体覆盖。

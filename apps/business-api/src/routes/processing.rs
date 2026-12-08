@@ -7,8 +7,8 @@ use axum::Json;
 use base64::Engine;
 use chrono::{DateTime, Utc};
 use document::query::DocumentStatusView;
-use document_processing::contract_profile::ContractMediaType;
-use document_processing::ports::{FinalizeReviewCommand, ProcessingReadScope};
+use document_processing::contract_profile::{ContractMediaType, CONTRACT_FIELDS_V1};
+use document_processing::ports::{FinalizeReviewCommand, ProcessingJobDetail, ProcessingReadScope};
 use document_processing::{
     ProcessingJob, ProcessingJobStatus, ProcessingRepositoryError, ReviewCandidateCommand,
     ReviewDecision,
@@ -54,8 +54,17 @@ pub struct ProcessingJobResponse {
     pub cancel_requested: bool,
     pub candidate_available: bool,
     pub review_available: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub contract_run: Option<ContractRunResponse>,
     pub created_at: chrono::DateTime<Utc>,
     pub updated_at: chrono::DateTime<Utc>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ContractRunResponse {
+    pub run_no: i64,
+    pub review_decision: Option<ReviewDecision>,
+    pub apply_eligible: bool,
 }
 
 fn context(context: &TenantContext) -> Result<(Uuid, Uuid), ApiError> {
@@ -109,7 +118,7 @@ fn map_error(error: &ProcessingRepositoryError) -> ApiError {
     }
 }
 
-fn response(detail: &document_processing::ports::ProcessingJobDetail) -> ProcessingJobResponse {
+fn response(detail: &ProcessingJobDetail) -> ProcessingJobResponse {
     ProcessingJobResponse {
         job_id: detail.job.id(),
         document_id: detail.job.document_id(),
@@ -126,9 +135,35 @@ fn response(detail: &document_processing::ports::ProcessingJobDetail) -> Process
         cancel_requested: detail.job.cancel_requested_at().is_some(),
         candidate_available: detail.candidate.is_some(),
         review_available: detail.review.is_some(),
+        contract_run: contract_run_response(detail),
         created_at: detail.job.created_at(),
         updated_at: detail.job.updated_at(),
     }
+}
+
+fn contract_run_response(detail: &ProcessingJobDetail) -> Option<ContractRunResponse> {
+    let job = &detail.job;
+    let run_no = job.contract_run_no()?;
+    let apply_eligible = job.status() == ProcessingJobStatus::Succeeded
+        && detail
+            .review
+            .as_ref()
+            .zip(detail.candidate.as_ref())
+            .is_some_and(|(review, candidate)| {
+                review.decision == ReviewDecision::Accepted
+                    && review.patch.is_none()
+                    && review.validate(candidate).is_ok()
+                    && candidate.tenant_id() == job.tenant_id()
+                    && candidate.job_id() == job.id()
+                    && candidate.content_revision() == job.document_content_revision()
+                    && candidate.document_revision_id() == job.document_revision_id()
+                    && candidate.prompt_version == CONTRACT_FIELDS_V1
+            });
+    Some(ContractRunResponse {
+        run_no,
+        review_decision: detail.review.as_ref().map(|review| review.decision),
+        apply_eligible,
+    })
 }
 
 #[derive(Debug, Deserialize)]

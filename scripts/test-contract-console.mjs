@@ -30,11 +30,6 @@ async function reservePort() {
   return server
 }
 
-const [first, second] = await Promise.all([reservePort(), reservePort()])
-const apiPort = first.address().port
-const uiPort = second.address().port
-const apiUrl = `http://127.0.0.1:${apiPort}`
-
 function closePort(server) {
   return new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve()))
 }
@@ -53,7 +48,7 @@ async function requireSuccess(command, args, env, cwd) {
   if (code !== 0) throw new Error(`${command} failed (${signal ?? code})`)
 }
 
-async function checkReady(api, worker) {
+async function checkReady(api, worker, apiUrl) {
   for (let attempt = 0; attempt < 120; attempt++) {
     if ([api, worker].some(({ child }) => child.exitCode !== null || child.signalCode !== null)) {
       throw new Error('Contract test API or worker exited during startup')
@@ -70,7 +65,19 @@ console.log(`Contract Chromium test uses isolated data at ${isolated}`)
 await requireSuccess(executable('migration'), ['--backend', 'sqlite', 'up'], {
   ...runtime, MIGRATION__DATABASE__URL: database,
 })
-await Promise.all([closePort(first), closePort(second)])
+const first = await reservePort()
+const apiPort = first.address().port
+const uiPort = await (async () => {
+  try {
+    const second = await reservePort()
+    const port = second.address().port
+    await closePort(second)
+    return port
+  } finally {
+    await closePort(first)
+  }
+})()
+const apiUrl = `http://127.0.0.1:${apiPort}`
 const api = run(executable('business-api'), [], {
   ...runtime,
   BUSINESS_API__ENV: 'development',
@@ -101,7 +108,7 @@ const worker = run(executable('business-worker'), [], {
 
 try {
   await Promise.race([
-    checkReady(api, worker),
+    checkReady(api, worker, apiUrl),
     api.completion.then(() => { throw new Error('Business API exited during startup') }),
     worker.completion.then(() => { throw new Error('Business Worker exited during startup') }),
   ])

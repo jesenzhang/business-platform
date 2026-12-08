@@ -276,6 +276,10 @@ async fn exercise_contract_http(app: TestApp, with_worker: bool) {
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{queued}");
+    assert_eq!(
+        data(&queued)["contract_run"],
+        json!({"run_no": 1, "review_decision": null, "apply_eligible": false})
+    );
     let job = uuid(data(&queued), "job_id");
     let (status, denied) = post_as(
         &app,
@@ -658,6 +662,11 @@ async fn accept_candidate(app: &TestApp, job: Uuid) -> (Uuid, i64) {
     )
     .await;
     assert!(status.is_success(), "{review}");
+    let (status, reviewed_job) = get_as(app, &job_uri, ROOT).await;
+    assert_eq!(status, StatusCode::OK, "{reviewed_job}");
+    let run = &data(&reviewed_job)["contract_run"];
+    assert_eq!(run["review_decision"], "accepted");
+    assert_eq!(run["apply_eligible"], true);
     (candidate_id, version)
 }
 

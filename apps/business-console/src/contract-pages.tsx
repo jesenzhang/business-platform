@@ -4,6 +4,7 @@ import { useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { Badge } from '@astryxdesign/core/Badge'
 import { Button } from '@astryxdesign/core/Button'
 import { Card } from '@astryxdesign/core/Card'
+import { Collapsible } from '@astryxdesign/core/Collapsible'
 import { Grid } from '@astryxdesign/core/Grid'
 import { Heading } from '@astryxdesign/core/Heading'
 import { HStack } from '@astryxdesign/core/HStack'
@@ -59,7 +60,7 @@ export function ContractsPage() {
     setSearch(params)
   }
 
-  return <>
+  return <VStack gap={4}>
     <PageHeader title="Contracts" action={<Button label="New contract" variant="primary" onClick={() => setShowCreate(true)} />} />
     {showCreate && <ContractForm onClose={() => setShowCreate(false)} />}
     <Card padding={5}>
@@ -74,23 +75,34 @@ export function ContractsPage() {
         </form>
         {query.isPending && <Loading />}
         {query.isError && <ErrorState error={query.error} />}
-        {query.data && (query.data.items.length ? <div role="region" aria-label="Contract results" tabIndex={0} className="overflow-x-auto">
-          <Table<ContractRow> data={query.data.items as ContractRow[]} idKey="contract_id" density="compact" columns={[
-            { key: 'title', header: 'Title', width: proportional(2),
-              renderCell: (item) => <Link href={`/contracts/${item.contract_id}`}>{item.title}</Link> },
-            { key: 'status', header: 'Status', renderCell: (item) => <ContractStatusBadge status={item.status} /> },
-            { key: 'version_no', header: 'Version' },
-            { key: 'organization_unit_id', header: 'Organization unit',
-              renderCell: (item) => <span className="break-all">{item.organization_unit_id}</span> },
-          ]} />
-        </div> : <Empty>No contracts match these filters.</Empty>)}
+        {query.data && (query.data.items.length ? <>
+          <div className="hidden min-w-0 md:block">
+            <Table<ContractRow> aria-label="Contract results" data={query.data.items as ContractRow[]} idKey="contract_id" density="compact" columns={[
+              { key: 'title', header: 'Title', width: proportional(2),
+                renderCell: (item) => <Link href={`/contracts/${item.contract_id}`}>{item.title}</Link> },
+              { key: 'status', header: 'Status', renderCell: (item) => <ContractStatusBadge status={item.status} /> },
+              { key: 'version_no', header: 'Version' },
+              { key: 'organization_unit_id', header: 'Organization unit', width: proportional(2),
+                renderCell: (item) => <span className="break-all">{item.organization_unit_id}</span> },
+            ]} />
+          </div>
+          <ul aria-label="Contract results" className="space-y-4 md:hidden">
+            {query.data.items.map((item) => <li key={item.contract_id}>
+              <VStack gap={1}>
+                <Link href={`/contracts/${item.contract_id}`}>{item.title}</Link>
+                <HStack gap={2} wrap="wrap"><ContractStatusBadge status={item.status} /><Text>Version {item.version_no}</Text></HStack>
+                <Text type="supporting">Organization unit · <span className="break-all">{item.organization_unit_id}</span></Text>
+              </VStack>
+            </li>)}
+          </ul>
+        </> : <Empty>No contracts match these filters.</Empty>)}
         <HStack gap={2} wrap="wrap">
           {cursor && <Button label="First page" variant="secondary" onClick={() => pageTo()} />}
           {query.data?.next_cursor && <Button label="Next page" variant="secondary" onClick={() => pageTo(query.data?.next_cursor ?? undefined)} />}
         </HStack>
       </VStack>
     </Card>
-  </>
+  </VStack>
 }
 
 function ContractStatusBadge({ status }: { status: ContractStatus }) {
@@ -164,7 +176,7 @@ function ContractRecord({ id }: { id: string }) {
   if (query.isPending) return <Loading />
   if (query.isError) return <ErrorState error={query.error} />
   const record = query.data
-  return <>
+  return <VStack gap={4}>
     <Link href="/contracts">All contracts</Link>
     <PageHeader title={record.fields.title} description={`Version ${record.version_no} · record revision ${record.aggregate_version}`}
       action={<ContractStatusBadge status={record.status} />} />
@@ -182,7 +194,7 @@ function ContractRecord({ id }: { id: string }) {
     {edit && record.status === 'draft' && <ContractForm current={edit} onClose={() => setEdit(undefined)} />}
     <ContractSource record={record} />
     <ContractHistory id={id} />
-  </>
+  </VStack>
 }
 
 function Fields({ version }: { version: ContractVersion }) {
@@ -201,14 +213,14 @@ function ContractHistory({ id }: { id: string }) {
       <Heading level={2}>Version history</Heading>
       {query.isPending && <Loading />}
       {query.error && <ErrorState error={query.error} />}
-      {query.data?.items.map((version) => <details key={version.version_no} className="min-w-0">
-        <summary className="cursor-pointer">Version {version.version_no} · {version.fields.title} · {new Date(version.recorded_at).toLocaleDateString()}</summary>
+      {query.data?.items.map((version) => <Collapsible key={version.version_no} defaultIsOpen={false}
+        trigger={`Version ${version.version_no} · ${version.fields.title} · ${new Date(version.recorded_at).toLocaleDateString()}`}>
         <VStack gap={3}>
           <Fields version={version} />
           {version.candidate && <Text>Candidate {version.candidate.candidate_id} · review {version.candidate.review_id}</Text>}
           {version.source && <SourcePreview contractId={id} source={version.source} />}
         </VStack>
-      </details>)}
+      </Collapsible>)}
       <HStack gap={2} wrap="wrap">
         {cursor && <Button label="Newest versions" variant="secondary" onClick={() => setCursor(undefined)} />}
         {query.data?.next_cursor && <Button label="Older versions" variant="secondary" onClick={() => setCursor(query.data?.next_cursor ?? undefined)} />}

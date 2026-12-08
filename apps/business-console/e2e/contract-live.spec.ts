@@ -1,4 +1,5 @@
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
+import { readFile } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
 import AxeBuilder from '@axe-core/playwright'
 import { expect, test } from '@playwright/test'
@@ -30,9 +31,9 @@ test('records a signed contract from authorized source evidence through the real
   })
   await post('/admin/role-bindings', { user_id: user, role_id: role.role_id, scope: { scope: 'tenant' } })
 
-  async function capture(name: string) {
+  async function capture(name: string, fullPage = true) {
     const path = info.outputPath(`${name}.png`)
-    await page.screenshot({ path, fullPage: true })
+    await page.screenshot({ path, fullPage, animations: 'disabled' })
     await info.attach(name, { path, contentType: 'image/png' })
   }
 
@@ -47,12 +48,37 @@ test('records a signed contract from authorized source evidence through the real
   await page.getByRole('button', { name: 'Save draft' }).click()
   await expect(page.getByRole('heading', { name: 'Draft awaiting evidence' })).toBeVisible()
 
-  await page.getByLabel('Source file (.txt, .md, .json)', { exact: true }).setInputFiles(source)
+  const fixtureBytes = Buffer.from((await readFile(source, 'utf8')).replaceAll('\r\n', '\n'))
+  expect(createHash('sha256').update(fixtureBytes).digest('hex'))
+    .toBe('63dff8e54935690dbafc3c800b1b61a67eed9d8f9b363ca88120c9f92159e870')
+  await page.locator('input[type="file"]').setInputFiles({
+    name: 'txt-valid.txt', mimeType: 'text/plain', buffer: fixtureBytes,
+  })
   await page.getByRole('button', { name: 'Upload document' }).click()
   await page.getByRole('button', { name: 'Link uploaded revision' }).click()
   await page.getByRole('button', { name: 'Preview source revision 1' }).click()
   await expect(page.getByText('Title: Facility Inspection Agreement', { exact: true })).toBeVisible()
-  await page.getByRole('button', { name: 'Extract contract fields' }).click()
+  const [started] = await Promise.all([
+    page.waitForResponse((response) => response.request().method() === 'POST' && response.url().endsWith('/processing-jobs')),
+    page.getByRole('button', { name: 'Extract contract fields' }).click(),
+  ])
+  expect(started.ok()).toBeTruthy()
+  const firstJob = (await started.json()).data.job_id
+  await expect(page.getByRole('button', { name: 'Accept candidate' })).toBeVisible({ timeout: 25_000 })
+  const firstCandidateResponse = await request.get(`${api}/api/v1/processing-jobs/${firstJob}/candidate`, {
+    headers: { Authorization: `Bearer ${token}` },
+  })
+  expect(firstCandidateResponse.ok()).toBeTruthy()
+  const firstCandidate = (await firstCandidateResponse.json()).data
+  await post(`/processing-jobs/${firstJob}/review`, {
+    decision: 'edited', candidate_version: firstCandidate.version, patch: { title: 'Reviewer edit' },
+  })
+  await page.reload()
+  const rerun = page.getByRole('button', { name: 'Run extraction again' })
+  await expect(page.getByText('Candidate edited', { exact: true })).toBeVisible()
+  await expect(rerun).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Preview selected changes' })).toHaveCount(0)
+  await rerun.click()
   await expect(page.getByRole('button', { name: 'Accept candidate' })).toBeVisible({ timeout: 25_000 })
   await capture('candidate-evidence')
   await page.getByRole('button', { name: 'Accept candidate' }).click()
@@ -67,7 +93,7 @@ test('records a signed contract from authorized source evidence through the real
   const dialog = page.getByRole('dialog', { name: 'Confirm field changes' })
   await expect(dialog.getByText(/Draft awaiting evidence → Facility Inspection Agreement/)).toBeVisible()
   await expect(dialog.getByText(/CNY 1200.50/)).toBeVisible()
-  await capture('apply-preview')
+  await capture('apply-preview', false)
   const { violations } = await new AxeBuilder({ page }).analyze()
   expect(violations.filter(({ impact }) => impact === 'critical' || impact === 'serious')).toEqual([])
   await page.keyboard.press('Escape')
@@ -85,12 +111,20 @@ test('records a signed contract from authorized source evidence through the real
   await expect(page.getByRole('button', { name: 'Edit draft' })).toHaveCount(0)
   await expect(page.getByRole('button', { name: 'Upload document' })).toHaveCount(0)
   await expect(page.getByRole('heading', { name: 'Extraction and review' })).toHaveCount(0)
-  await expect(page.getByText(/Version 1 · Inspection draft/)).toBeVisible()
+  const initialVersion = page.getByRole('button', { name: /Version 1 · Inspection draft/ })
+  await expect(initialVersion).toBeVisible()
+  await expect(initialVersion).toHaveAttribute('aria-expanded', 'false')
+  await initialVersion.focus()
+  await page.keyboard.press('Enter')
+  await expect(initialVersion).toHaveAttribute('aria-expanded', 'true')
   await page.setViewportSize({ width: 390, height: 844 })
+  await page.evaluate(() => window.scrollTo(0, 0))
   await capture('signed-contract-mobile')
   expect(await page.locator('body').evaluate((node) => node.scrollWidth)).toBeLessThanOrEqual(390)
 
   await page.getByRole('link', { name: 'All contracts' }).click()
-  await expect(page.getByRole('link', { name: 'Facility Inspection Agreement' })).toBeVisible()
+  const results = page.getByRole('list', { name: 'Contract results' })
+  await expect(results.getByRole('link', { name: 'Facility Inspection Agreement' })).toBeVisible()
+  await expect(results.getByText(unit.unit_id)).toBeVisible()
   await capture('contract-list-mobile')
 })

@@ -107,6 +107,15 @@ impl Source {
         key: &str,
         media_type: Option<ContractMediaType>,
     ) -> Result<ProcessingJob, document_processing::ProcessingDomainError> {
+        self.job_at(key, media_type, Utc::now())
+    }
+
+    fn job_at(
+        &self,
+        key: &str,
+        media_type: Option<ContractMediaType>,
+        now: chrono::DateTime<Utc>,
+    ) -> Result<ProcessingJob, document_processing::ProcessingDomainError> {
         let mut job = ProcessingJob::queue_for_revision(
             self.tenant_id,
             self.document_id,
@@ -115,7 +124,7 @@ impl Source {
             key.to_owned(),
             self.operator,
             3,
-            Utc::now(),
+            now,
         )?;
         if let Some(media_type) = media_type {
             job.bind_contract_profile(media_type)?;
@@ -192,7 +201,11 @@ async fn run_contract(
     );
 
     let next = store
-        .create_job(&source.job("next", Some(ContractMediaType::Markdown))?)
+        .create_job(&source.job_at(
+            "next",
+            Some(ContractMediaType::Markdown),
+            first.created_at() - chrono::TimeDelta::seconds(1),
+        )?)
         .await
         .context("create second managed DI run")?;
     let latest = store
@@ -201,6 +214,7 @@ async fn run_contract(
         .context("read the newest managed DI run")?
         .ok_or(ProcessingRepositoryError::NotFound)?;
     assert_eq!(latest.job.id(), next.id());
+    assert!(latest.job.created_at() < first.created_at());
     assert_ne!(latest.job.id(), first.id());
     assert_eq!(latest.job.contract_run_no(), Some(2));
     assert_eq!(

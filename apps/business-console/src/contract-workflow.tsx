@@ -6,18 +6,19 @@ import { Card } from '@astryxdesign/core/Card'
 import { CheckboxInput } from '@astryxdesign/core/CheckboxInput'
 import { CodeBlock } from '@astryxdesign/core/CodeBlock'
 import { Dialog, DialogHeader } from '@astryxdesign/core/Dialog'
+import { FileInput } from '@astryxdesign/core/FileInput'
 import { Heading } from '@astryxdesign/core/Heading'
 import { HStack } from '@astryxdesign/core/HStack'
 import { Text } from '@astryxdesign/core/Text'
 import { VStack } from '@astryxdesign/core/VStack'
-import { ApiError, getCandidate, getJob, listDocumentJobs } from './api'
+import { ApiError, getCandidate, listDocumentJobs } from './api'
 import { ErrorState, Loading, StatusPill } from './components'
 import {
   confirmAction, extractContractFields, linkContractSource, prepareApply, prepareSign, previewAction,
   readContractSource, reviewContractCandidate, uploadContractSource,
   type Action, type ActionPreview, type ContractDetail, type Field, type Source,
 } from './contract-api'
-import { fieldLabels, formatField, useCommandKey } from './contract-ui'
+import { fieldLabels, formatField, latestManagedRun, useCommandKey } from './contract-ui'
 import type { Candidate, ProcessingJob, ReviewDecision } from './contracts'
 
 export function SourcePreview({ contractId, source }: { contractId: string; source: Source }) {
@@ -63,7 +64,7 @@ function UploadSource({ record }: { record: ContractDetail }) {
   const cache = useQueryClient()
   const uploadKey = useCommandKey()
   const linkKey = useCommandKey()
-  const [file, setFile] = useState<File>()
+  const [file, setFile] = useState<File | null>(null)
   const upload = useMutation({ mutationFn: (selected: File) =>
     uploadContractSource(id, selected, uploadKey(id, selected)) })
   const link = useMutation({
@@ -78,15 +79,14 @@ function UploadSource({ record }: { record: ContractDetail }) {
   })
   const busy = upload.isPending || link.isPending
   return <VStack gap={2}>
-    <label>
-      <span className="block">Source file (.txt, .md, .json)</span>
-      <input type="file" accept=".txt,.md,.markdown,.json,text/plain,text/markdown,application/json"
-        disabled={busy} className="max-w-full" onChange={(event) => {
-          upload.reset()
-          link.reset()
-          setFile(event.currentTarget.files?.[0])
-        }} />
-    </label>
+    <FileInput label="Source file" value={file} isDisabled={busy}
+      accept=".txt,.md,.markdown,.json,text/plain,text/markdown,application/json"
+      maxSize={10 * 1024 * 1024} description="TXT, Markdown, or JSON up to 10 MiB."
+      onChange={(selection) => {
+        upload.reset()
+        link.reset()
+        setFile(selection instanceof File ? selection : null)
+      }} />
     {upload.data && <Text>Uploaded revision {upload.data.content_revision}. Link it to use it as the contract source.</Text>}
     <HStack gap={2} wrap="wrap">
       <Button label="Upload document" variant="secondary" isDisabled={!file || busy || Boolean(upload.data)}
@@ -110,6 +110,10 @@ function Extraction({ record, source }: { record: ContractDetail; source: Source
     queryKey: jobsKey,
     queryFn: () => listDocumentJobs(source.document_id),
     retry: false,
+    refetchInterval: (query) => {
+      const latest = latestManagedRun(query.state.data, source)
+      return latest && activeStates.includes(latest.status) ? 1200 : 10000
+    },
   })
   const start = useMutation({
     mutationFn: () => extractContractFields(source, key({ source, attempt })),
@@ -118,7 +122,10 @@ function Extraction({ record, source }: { record: ContractDetail; source: Source
       setAttempt((previous) => previous + 1)
     },
   })
-  const latest = jobs.data?.find((job) => job.content_revision === source.content_revision)
+  const latest = jobs.isSuccess ? latestManagedRun(jobs.data, source) : undefined
+  const refreshJobs = () => cache.invalidateQueries({ queryKey: jobsKey })
+  const canRetry = latest && (['failed', 'rejected', 'cancelled'].includes(latest.status)
+    || (latest.status === 'succeeded' && Boolean(latest.contract_run?.review_decision) && !latest.contract_run?.apply_eligible))
   return <VStack gap={3}>
     <Heading level={3}>Extraction and review</Heading>
     {jobs.isPending && <Loading />}
@@ -126,31 +133,14 @@ function Extraction({ record, source }: { record: ContractDetail; source: Source
     {!latest && jobs.isSuccess && <Button label="Extract contract fields" variant="secondary" isLoading={start.isPending}
       isDisabled={start.isPending} onClick={() => start.mutate()} />}
     {start.error && <ErrorState error={start.error} />}
-    {latest && <ExtractionJob key={latest.job_id} jobId={latest.job_id} record={record} source={source}
-      retry={() => start.mutate()} retrying={start.isPending} />}
-  </VStack>
-}
-
-function ExtractionJob({ jobId, record, source, retry, retrying }: {
-  jobId: string; record: ContractDetail; source: Source; retry: () => void; retrying: boolean
-}) {
-  const job = useQuery({
-    queryKey: ['contract', record.contract_id, 'source-job', jobId],
-    queryFn: () => getJob(jobId),
-    retry: false,
-    refetchInterval: (query) => {
-      const data = query.state.data
-      return !query.state.error && (!data || activeStates.includes(data.status)) ? 1200 : false
-    },
-  })
-  if (job.isPending) return <Loading />
-  if (job.isError) return <ErrorState error={job.error} />
-  return <VStack gap={2}>
-    <StatusPill value={job.data.status} />
-    {job.data.failure_code && <Text type="supporting">{job.data.failure_code}</Text>}
-    {['failed', 'rejected', 'cancelled'].includes(job.data.status) &&
-      <Button label="Run extraction again" variant="secondary" isLoading={retrying} isDisabled={retrying} onClick={retry} />}
-    {job.data.candidate_available && <CandidatePanel record={record} job={job.data} source={source} />}
+    {latest && <VStack gap={2} key={latest.job_id}>
+      <StatusPill value={latest.status} />
+      {latest.failure_code && <Text type="supporting">{latest.failure_code}</Text>}
+      {latest.contract_run?.review_decision && <Text>Candidate {latest.contract_run.review_decision}</Text>}
+      {canRetry && <Button label="Run extraction again" variant="secondary" isLoading={start.isPending}
+        isDisabled={start.isPending} onClick={() => start.mutate()} />}
+      {latest.candidate_available && <CandidatePanel record={record} job={latest} source={source} refreshJobs={refreshJobs} />}
+    </VStack>}
   </VStack>
 }
 
@@ -166,7 +156,9 @@ function evidenceFor(candidate: Candidate, field: Field, source: Source) {
   return `Lines ${location.line_start}–${location.line_end}`
 }
 
-function CandidatePanel({ record, job, source }: { record: ContractDetail; job: ProcessingJob; source: Source }) {
+function CandidatePanel({ record, job, source, refreshJobs }: {
+  record: ContractDetail; job: ProcessingJob; source: Source; refreshJobs: () => Promise<unknown>
+}) {
   const query = useQuery({
     queryKey: ['contract', record.contract_id, 'candidate', job.job_id],
     queryFn: () => getCandidate(job.job_id),
@@ -176,20 +168,20 @@ function CandidatePanel({ record, job, source }: { record: ContractDetail; job: 
   if (query.isError) return <ErrorState error={query.error} />
   if (query.data.content_revision !== source.content_revision) return <Text>The candidate belongs to a different document revision.</Text>
   return <CandidateReview key={`${query.data.candidate_id}:${query.data.version}`} contract={record}
-    candidate={query.data} job={job} source={source} />
+    candidate={query.data} job={job} source={source} refreshJobs={refreshJobs} />
 }
 
-function CandidateReview({ contract, candidate, job, source }: {
-  contract: ContractDetail; candidate: Candidate; job: ProcessingJob; source: Source
+function CandidateReview({ contract, candidate, job, source, refreshJobs }: {
+  contract: ContractDetail; candidate: Candidate; job: ProcessingJob; source: Source; refreshJobs: () => Promise<unknown>
 }) {
-  const cache = useQueryClient()
   const key = useCommandKey()
   const [selected, setSelected] = useState<Field[]>([])
   const [applied, setApplied] = useState(false)
   const review = useMutation({
     mutationFn: (decision: ReviewDecision) =>
       reviewContractCandidate(job.job_id, candidate.version, decision, key(decision)),
-    onSuccess: () => { void cache.invalidateQueries({ queryKey: ['contract', contract.contract_id, 'source-job', job.job_id] }) },
+    onSuccess: refreshJobs,
+    onError: (error) => { if (error instanceof ApiError && error.status === 409) void refreshJobs() },
   })
   const fields = object(candidate.payload.fields)
   const available = (Object.keys(fieldLabels) as Field[]).flatMap((field) => {
@@ -198,9 +190,8 @@ function CandidateReview({ contract, candidate, job, source }: {
     return lines && raw != null ? [{ field, lines, value: formatField(raw) }] : []
   })
   const appliedToCurrentVersion = applied || contract.candidate?.candidate_id === candidate.candidate_id
-  const canPrepare = !appliedToCurrentVersion && (review.data?.review.decision === 'accepted'
-    || (job.review_available && job.status === 'succeeded' && review.data?.review.decision !== 'rejected'))
-  const canReview = job.status === 'waiting_for_review' && !review.data && !job.review_available
+  const canPrepare = !appliedToCurrentVersion && job.contract_run?.review_decision === 'accepted' && job.contract_run.apply_eligible
+  const canReview = job.status === 'waiting_for_review' && !review.data && job.contract_run?.review_decision === null
   return <VStack gap={3}>
     <Text type="supporting">Candidate version {candidate.version} · document revision {source.content_revision}</Text>
     {!available.length && <Text>No verified fields were extracted.</Text>}
@@ -216,7 +207,6 @@ function CandidateReview({ contract, candidate, job, source }: {
       <Button label="Accept candidate" variant="primary" isDisabled={review.isPending} onClick={() => review.mutate('accepted')} />
     </HStack>}
     {review.error && <ErrorState error={review.error} />}
-    {review.data && <Banner status="success" title={`Candidate ${review.data.review.decision}`} description="Review recorded." />}
     {appliedToCurrentVersion && <Banner status="success" title="Candidate applied" />}
     {canPrepare && <ApprovalAction action="apply" record={contract} disabled={!selected.length}
       prepare={(commandKey) => prepareApply(contract.contract_id, {
@@ -233,6 +223,11 @@ export function SignatureAction({ record }: { record: ContractDetail }) {
     prepare={(key) => prepareSign(record.contract_id, record.version_no, record.aggregate_version, key)} />
 }
 
+function hasStaleApprovalInput(error: Error) {
+  return error instanceof ApiError && ['CANDIDATE_STALE', 'CONTRACT_VERSION_CONFLICT', 'CONTENT_REVISION_MISMATCH',
+    'AUTHORITY_STATE_CHANGED', 'SIGNED_VERSION_IMMUTABLE', 'APPLY_ALREADY_COMMITTED'].includes(error.code)
+}
+
 function ApprovalAction({ action, record, intent, prepare, disabled, onConfirmed }: {
   action: Action
   record: ContractDetail
@@ -241,12 +236,17 @@ function ApprovalAction({ action, record, intent, prepare, disabled, onConfirmed
   disabled?: boolean
   onConfirmed?: () => void
 }) {
+  const cache = useQueryClient()
   const [id, setId] = useState<string>()
   const [attempt, setAttempt] = useState(0)
   const key = useCommandKey()
+  const refreshOnStale = (error: Error) => {
+    if (hasStaleApprovalInput(error)) void cache.invalidateQueries({ queryKey: ['contract', record.contract_id] })
+  }
   const mutation = useMutation({
     mutationFn: () => prepare(key({ intent, attempt })),
     onSuccess: (result) => setId(result.preparation_id),
+    onError: refreshOnStale,
   })
   const close = () => {
     setId(undefined)
@@ -258,18 +258,26 @@ function ApprovalAction({ action, record, intent, prepare, disabled, onConfirmed
       isDisabled={disabled || mutation.isPending || Boolean(id)} isLoading={mutation.isPending} onClick={() => mutation.mutate()} />
     {mutation.error && <ErrorState error={mutation.error} />}
     {id && <ApprovalDialog key={id} action={action} contractId={record.contract_id} preparationId={id}
-      onClose={close} onConfirmed={onConfirmed} />}
+      onClose={close} onConfirmed={onConfirmed} onError={refreshOnStale} />}
   </VStack>
 }
 
-function ApprovalDialog({ action, contractId, preparationId, onClose, onConfirmed }: {
-  action: Action; contractId: string; preparationId: string; onClose: () => void; onConfirmed?: () => void
+function ApprovalDialog({ action, contractId, preparationId, onClose, onConfirmed, onError }: {
+  action: Action; contractId: string; preparationId: string; onClose: () => void; onConfirmed?: () => void;
+  onError: (error: Error) => void
 }) {
   const cache = useQueryClient()
   const [confirmationKey] = useState(() => crypto.randomUUID())
   const preview = useQuery({
     queryKey: ['contract', contractId, 'approval-preview', action, preparationId],
-    queryFn: ({ signal }) => previewAction(contractId, action, preparationId, signal),
+    queryFn: async ({ signal }) => {
+      try {
+        return await previewAction(contractId, action, preparationId, signal)
+      } catch (error) {
+        if (error instanceof Error) onError(error)
+        throw error
+      }
+    },
     gcTime: 0,
     retry: false,
     refetchOnWindowFocus: false,
@@ -278,6 +286,7 @@ function ApprovalDialog({ action, contractId, preparationId, onClose, onConfirme
   const confirm = useMutation({
     mutationFn: ({ expected_version, preview_digest, confirmation_nonce }: ActionPreview) =>
       confirmAction(contractId, action, preparationId, { expected_version, preview_digest, confirmation_nonce }, confirmationKey),
+    onError,
     onSuccess: () => {
       onConfirmed?.()
       onClose()
@@ -306,7 +315,7 @@ function ApprovalDialog({ action, contractId, preparationId, onClose, onConfirme
       <HStack gap={2} wrap="wrap">
         <Button label="Cancel" variant="secondary" isDisabled={confirm.isPending} onClick={onClose} />
         <Button label={action === 'apply' ? 'Confirm and apply' : 'Record signature'} variant="primary"
-          isDisabled={!data || confirm.isPending} isLoading={confirm.isPending} onClick={() => { if (data) confirm.mutate(data) }} />
+          isDisabled={!data || preview.isError || confirm.isPending} isLoading={confirm.isPending} onClick={() => { if (data) confirm.mutate(data) }} />
       </HStack>
     </VStack>
   </Dialog>
