@@ -1,6 +1,6 @@
 # PLAN-0017 S6 验收记录
 
-> 状态 **BLOCKED**，PLAN-0017 保持 Active。主干基线为 `00c0ab53f2d4439a67bc86d998de5f5541262124`。当前 S6 证据候选为 `224c85a1fe2947fed6a226cbc32cfa90e140b5b7`。 [Draft PR #27](https://github.com/jesenzhang/business-platform/pull/27) [固定候选 CI](https://github.com/jesenzhang/business-platform/actions/runs/47999829678)
+> 状态 **BLOCKED**，PLAN-0017 保持 Active。主干基线为 `00c0ab53f2d4439a67bc86d998de5f5541262124`。基础闭环与性能证据为 `224c85a1fe2947fed6a226cbc32cfa90e140b5b7`，Outbox 后继候选为 `8f39c2f46e1f9a28411fbd0263bc52d7d9cfa273`。 [历史 Draft PR #27](https://github.com/jesenzhang/business-platform/pull/27) [基础闭环固定 CI](https://github.com/jesenzhang/business-platform/actions/runs/47999829678)
 
 ## 已关闭阶段
 
@@ -18,7 +18,7 @@
 | PostgreSQL 容量、延迟 | **PASS**。两个租户各 1,000 份合同，并发 50，每类预热 50 次、采样 200 次。首次 Release 的 Apply 612.96 ms 超出 500 ms。缩短租户 Audit 锁的持有范围后，固定候选 Release 的 List p95 46.89 ms、Detail 82.22 ms、Apply 332.64 ms，三项通过，所有请求零错误。 [原始计时和可执行文件 SHA-256](evidence/2026-12-08-plan0017-224c85a-performance.json) |
 | API 崩溃后的合同读与重放 | **PASS**。DI Worker 停止时杀掉并重启两套 API，读取及同键重放耗时 656.51 ms。两租户共 2,000 份合同和 2,250 条版本逐条核对通过。 |
 | 抽取 Worker 租约恢复 | **PASS**。终止已领用任务的 Worker，替代 Worker 在 10.42 秒后为同一 Job 生成预期候选。 |
-| Outbox 发布恢复 | **BLOCKED**。真实 PostgreSQL 能证明事实与合同事务原子持久化，`ReliableOutbox` 契约证明领取与重投。当前组合根没有可观察的真实 `EventPublisher` 发布路径，业务 Worker 恢复后 120 秒门禁无法执行。关闭条件是明确发布目标，复用已有领取及 fencing，使用真实发布器和消费者记录相同 event ID，并在 Worker 中断及恢复后测量。 |
+| Outbox 发布恢复 | **PASS**。后继候选 `8f39c2f46e1f9a28411fbd0263bc52d7d9cfa273` 在隔离 PostgreSQL 与 JetStream 2.14.10 上分别终止领取后的实际 Worker 和 broker 确认后的实际 Worker，消费者在替代 Worker 启动后 15.327 秒与 15.161 秒观察到原事件。持久化消费者去重通过。配置不合规时不领取，其他上下文事件保持待发布。固定 SHA 独立运行与恢复复审通过。后继候选的 PR CI 十项全部通过，包含真实 Chromium。基础设施作业复跑两个场景分别为 15.224 秒和 15.227 秒。 [恢复日志](evidence/2026-12-08-plan0017-8f39c2f-outbox-recovery.log) [后继 Draft PR #29](https://github.com/jesenzhang/business-platform/pull/29) [后继固定 CI](https://github.com/jesenzhang/business-platform/actions/runs/48093366716) |
 | 授权真实 AI Provider | **PASS**，独立 reviewer 已核对测试和运行日志。使用用户授权的 `qwen3_vl` 端点运行固定候选的真实 Provider smoke。TXT、Markdown、JSON 三个合成样本均通过，每个样本的标题、金额、生效日和到期日均有服务端复核的来源行证据。1 项测试通过，耗时 8.62 秒。组合实栈 CI 使用确定性提取器，真实 Provider smoke 直接通过 `ModelBackedExtractor` 执行。 [运行证据](evidence/2026-12-08-plan0017-224c85a-provider-smoke.log) |
 | 许可证、镜像扫描 | Rust 元数据 455 个外部包和 npm 锁定 479 个包均有许可证声明。本轮完成清单检查，仓库未配置许可证准入策略。Trivy 0.74.0 扫描 Linux amd64 测试依赖镜像。PostgreSQL 16.4 为 236 HIGH、24 CRITICAL，MinIO 为 131 HIGH、7 CRITICAL。计数为扫描发现条目。业务发布镜像扫描 **NOT RUN**，待构建并固定镜像摘要后扫描。 |
 | 独立最终验收 | `9a1b6ad` 独立验收 **CHANGES REQUIRED**，发现组合实栈、恢复、Outbox 和真实 Provider 证据缺口。`b6b666b` 因编译失败被拒绝，随后清除了测试构造器和严格 Clippy 问题。`224c85a` 组合接线静态复审 **PASS**，S6 整体验收 **BLOCKED**。 [早期失败 CI](https://github.com/jesenzhang/business-platform/actions/runs/47998843623) |

@@ -1,0 +1,14 @@
+Candidate: 8f39c2f46e1f9a28411fbd0263bc52d7d9cfa273
+Broker: NATS JetStream 2.14.10, isolated loopback
+Database: PostgreSQL 18.4, dedicated test database
+Command: cargo test --locked -p business-worker --test contract_outbox -- --include-ignored --nocapture
+
+Contract Outbox after_claim recovery and observation: 15327 ms
+Contract Outbox after_ack recovery and observation: 15161 ms
+test contract_events_recover_with_broker_ack_and_idempotent_consumer ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 33.42s
+
+CI run: 48093366716 / infrastructure job 147572751775
+Contract Outbox after_claim recovery and observation: 15224 ms
+Contract Outbox after_ack recovery and observation: 15227 ms
+Named test: PASS
