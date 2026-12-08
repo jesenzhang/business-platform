@@ -21,3 +21,7 @@
 | P2 HTTP Delivery 重复实现 Apply 的审阅资格规则。 | 把共享审阅资格判定移到 DI 业务边界。HTTP 映射资格，正式 Apply 保留实时所有者校验。 |
 
 2026-12-08，严格审计确认 `serde_json 1.0.154` 命中 RUSTSEC-2026-0649 和 RUSTSEC-2026-0650。候选锁文件仅更新 `serde_json` 至 `1.0.157`，本地严格审计通过。两条公告的当前 CI 关闭证据须绑定修复后的固定 SHA。
+
+## `93f2b54` 复审与真实浏览器失败
+
+固定提交 `93f2b544c26880beb7fc609239950de421490282` 的独立规格与独立规范复审均为 **PASS**，严格安全作业通过。真实 Chromium 作业仍为 **FAIL**。浏览器以真实 API 完成草稿、上传、抽取、Edited 后重试及 Accepted 审阅。在刷新详情时，网络追踪记录首次 Detail 无响应，随后两个 Detail 请求收到 Identity 503。上一候选也出现同类 Identity 503。继续检查 SQLite Identity 的取消和事务释放，关闭条件为回归证明连接可重用以及固定 SHA 的完整 Chromium 门禁通过。 [固定提交 CI](https://github.com/jesenzhang/business-platform/actions/runs/47953817030)

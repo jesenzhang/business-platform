@@ -241,38 +241,57 @@ fn build_audit(
 }
 
 // ---------------------------------------------------------------------------
-// manual `SQLite` transaction control
+// `SQLite` transaction control
 //
 // The resolve and mutation paths rely on `BEGIN IMMEDIATE` for
 // single-process writer serialization instead of the `PostgreSQL` advisory
 // locks the `identity-postgres` adapter takes; `SQLite` is only supported
-// as a local, single-process deployment.
+// as a local, single-process deployment. Use an SQLx transaction so a
+// cancelled request rolls back before the pooled connection can be reused.
 // ---------------------------------------------------------------------------
 
 async fn begin_immediate(
-    connection: &mut sqlx::SqliteConnection,
-) -> Result<(), IdentityStoreError> {
-    sqlx::query("BEGIN IMMEDIATE")
-        .execute(&mut *connection)
+    pool: &SqlitePool,
+) -> Result<sqlx::Transaction<'static, sqlx::Sqlite>, IdentityStoreError> {
+    pool.begin_with("BEGIN IMMEDIATE")
         .await
-        .map(|_| ())
         .map_err(map_sqlx_error)
 }
 
-async fn commit_tx(connection: &mut sqlx::SqliteConnection) -> Result<(), IdentityStoreError> {
-    sqlx::query("COMMIT")
-        .execute(&mut *connection)
-        .await
-        .map(|_| ())
-        .map_err(map_sqlx_error)
-}
+#[cfg(test)]
+mod transaction_tests {
+    use super::{begin_immediate, fetch_user, run_migrations};
+    use chrono::Utc;
+    use sqlx::sqlite::SqlitePoolOptions;
+    use uuid::Uuid;
 
-async fn rollback_tx(connection: &mut sqlx::SqliteConnection) -> Result<(), IdentityStoreError> {
-    sqlx::query("ROLLBACK")
-        .execute(&mut *connection)
-        .await
-        .map(|_| ())
-        .map_err(map_sqlx_error)
+    #[tokio::test]
+    async fn dropped_identity_write_leaves_the_connection_reusable(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await?;
+        run_migrations(&pool).await?;
+
+        let user_id = Uuid::now_v7();
+        let mut transaction = begin_immediate(&pool).await?;
+        sqlx::query(
+            "INSERT INTO platform_users (user_id, status, created_at, updated_at) VALUES (?1,'active',?2,?2)",
+        )
+        .bind(user_id.to_string())
+        .bind(Utc::now().to_rfc3339())
+        .execute(&mut *transaction)
+        .await?;
+        assert!(fetch_user(&mut transaction, user_id).await?.is_some());
+        // An HTTP request can be cancelled while it owns the write lock.
+        drop(transaction);
+
+        let mut next = begin_immediate(&pool).await?;
+        assert!(fetch_user(&mut next, user_id).await?.is_none());
+        next.commit().await?;
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1006,14 +1025,13 @@ impl IdentityResolvePort for SqliteIdentityStore {
         &self,
         command: ResolvePrincipalCommit,
     ) -> Result<ResolvedPrincipal, IdentityStoreError> {
-        let mut connection = self.pool.acquire().await.map_err(map_sqlx_error)?;
         // `BEGIN IMMEDIATE` takes the write lock up front, serializing
         // concurrent first-contact provisioning for this exact external key
         // in the single-process profile (in place of the `PostgreSQL`
         // advisory lock). The audit chain writer keeps its own ordering.
-        begin_immediate(&mut connection).await?;
+        let mut transaction = begin_immediate(&self.pool).await?;
         let result = provision_in_tx(
-            &mut connection,
+            &mut transaction,
             &command.issuer,
             &command.subject,
             command.claimed_user_id,
@@ -1024,11 +1042,11 @@ impl IdentityResolvePort for SqliteIdentityStore {
         .await;
         match result {
             Ok(resolved) => {
-                commit_tx(&mut connection).await?;
+                transaction.commit().await.map_err(map_sqlx_error)?;
                 Ok(resolved)
             }
             Err(error) => {
-                rollback_tx(&mut connection).await?;
+                transaction.rollback().await.map_err(map_sqlx_error)?;
                 Err(error)
             }
         }
@@ -1041,18 +1059,17 @@ impl IdentityCommandPort for SqliteIdentityStore {
         &self,
         command: CreateMembershipCommit,
     ) -> Result<MembershipCommitOutcome, IdentityStoreError> {
-        let mut connection = self.pool.acquire().await.map_err(map_sqlx_error)?;
         // `BEGIN IMMEDIATE` provides the single-process writer serialization
         // that the `PostgreSQL` adapter achieves with advisory locks.
-        begin_immediate(&mut connection).await?;
-        let result = create_membership_tx(&mut connection, &command).await;
+        let mut transaction = begin_immediate(&self.pool).await?;
+        let result = create_membership_tx(&mut transaction, &command).await;
         match result {
             Ok(outcome) => {
-                commit_tx(&mut connection).await?;
+                transaction.commit().await.map_err(map_sqlx_error)?;
                 Ok(outcome)
             }
             Err(error) => {
-                rollback_tx(&mut connection).await?;
+                transaction.rollback().await.map_err(map_sqlx_error)?;
                 Err(error)
             }
         }
@@ -1062,18 +1079,17 @@ impl IdentityCommandPort for SqliteIdentityStore {
         &self,
         command: ChangeMembershipStatusCommit,
     ) -> Result<MembershipCommitOutcome, IdentityStoreError> {
-        let mut connection = self.pool.acquire().await.map_err(map_sqlx_error)?;
         // `BEGIN IMMEDIATE` provides the single-process writer serialization
         // that the `PostgreSQL` adapter achieves with advisory locks.
-        begin_immediate(&mut connection).await?;
-        let result = change_membership_status_tx(&mut connection, &command).await;
+        let mut transaction = begin_immediate(&self.pool).await?;
+        let result = change_membership_status_tx(&mut transaction, &command).await;
         match result {
             Ok(outcome) => {
-                commit_tx(&mut connection).await?;
+                transaction.commit().await.map_err(map_sqlx_error)?;
                 Ok(outcome)
             }
             Err(error) => {
-                rollback_tx(&mut connection).await?;
+                transaction.rollback().await.map_err(map_sqlx_error)?;
                 Err(error)
             }
         }
@@ -1083,18 +1099,17 @@ impl IdentityCommandPort for SqliteIdentityStore {
         &self,
         command: ChangeUserStatusCommit,
     ) -> Result<UserCommitOutcome, IdentityStoreError> {
-        let mut connection = self.pool.acquire().await.map_err(map_sqlx_error)?;
         // `BEGIN IMMEDIATE` provides the single-process writer serialization
         // that the `PostgreSQL` adapter achieves with advisory locks.
-        begin_immediate(&mut connection).await?;
-        let result = change_user_status_tx(&mut connection, &command).await;
+        let mut transaction = begin_immediate(&self.pool).await?;
+        let result = change_user_status_tx(&mut transaction, &command).await;
         match result {
             Ok(outcome) => {
-                commit_tx(&mut connection).await?;
+                transaction.commit().await.map_err(map_sqlx_error)?;
                 Ok(outcome)
             }
             Err(error) => {
-                rollback_tx(&mut connection).await?;
+                transaction.rollback().await.map_err(map_sqlx_error)?;
                 Err(error)
             }
         }
