@@ -2,7 +2,7 @@
 
 > 文档 ID：PLAN-0017
 > 版本：0.2（S1 契约评审稿）
-> 状态：**Active，2026-12-04**。截至 2026-12-07，Gate-0、Gate-1 与 S2–S4 已通过，S5 实施中。S6 的 Accepted Candidate 仍需独立验收。
+> 状态：**Active，2026-12-04**。截至 2026-12-07，Gate-0、Gate-1 与 S2–S5 已通过，S6 验收中。S6 的 Accepted Candidate 仍需独立验收。
 > 日期：2026-12-04
 > 责任模块：Contract Management（正式字段与版本所有者）；协同：Document Management、Document Intelligence（`document-processing`）、Policy/IAM、Audit、Business Console Frontend
 > 计划基线：`origin/main` @ `00c0ab53f2d4439a67bc86d998de5f5541262124`。[S0 独立复审](../../reports/2026-12-04-S0-MAINLINE-BASELINE.md)固定到 `7d10b5510f9093d9e24cb08a070da9ebeedd23a0`。初稿保留在 `73c5caa`。
@@ -144,12 +144,12 @@ S1 的独立评审范围为实施契约。各实现阶段按 §11 记录合同�
 | 阶段 2 | Contract Domain + Application 用例与端口（不接 HTTP、不启 Worker） | 固定 `dc3ff44` 的 14 项合同测试、全仓门禁和[两项独立复审](../../reviews/2026-12-04-plan0017-s2-review.md)通过 | **PASS** |
 | 阶段 3 | 合同 PostgreSQL / SQLite 适配器、增量迁移与 PLAN-0013 授权；Outbox、幂等存储、版本并发 | `29cde5d` 的真实数据库契约、迁移、全仓门禁及[独立复审](../../reviews/2026-12-04-plan0017-s3-review.md)通过，[固定提交 CI](https://github.com/jesenzhang/business-platform/actions/runs/47520250733) 十项成功 | **PASS** |
 | 阶段 4 | 公开 Contract List/Detail、LinkDocumentRevision、ApplyCandidate、Sign；与 DM/DI 公开 API 和事件集成 | [两项独立复审](../../reviews/2026-12-07-plan0017-s4-checkpoint-review.md)通过。[固定提交 CI](https://github.com/jesenzhang/business-platform/actions/runs/47762491217) 十项成功，包含真实 PostgreSQL、MinIO 与 E2E。 | **PASS** |
-| 阶段 5（受门禁前端 WP） | 按 Astryx 基线完成合同列表、详情、文档关联、抽取审阅和字段应用 | 既有客户端和 DTO 语义兼容，无页面级全局 CSS，全部前端门禁 + Chromium 证据。合同 Apply、预览及 DI Review 已通过真实 API 验证。 | 实施中 |
-| 阶段 6（收口） | 脱敏样本 E2E、全部门禁、文档同步、独立验收评审、计划状态迁移 | 完成定义 §12 全部满足；归档与否由评审决定 | 未开始 |
+| 阶段 5（受门禁前端 WP） | 按 Astryx 基线完成合同列表、详情、文档关联、抽取审阅和字段应用 | 既有客户端和 DTO 语义兼容，无页面级全局 CSS，全部前端门禁 + Chromium 证据。合同 Apply、预览及 DI Review 已通过真实 API 验证。固定提交 `431ef0e` 获得两项独立复审通过，[CI 十项成功并保存真实 Chromium 截图](https://github.com/jesenzhang/business-platform/actions/runs/47954689055)。 | **PASS** |
+| 阶段 6（收口） | 脱敏样本 E2E、全部门禁、文档同步、独立验收评审、计划状态迁移 | 完成定义 §12 全部满足；归档与否由评审决定 | 验收中 |
 
 **依赖规则**：PLAN-0014 R2 准入不是本计划前置条件；PLAN-0006 必须继续 BLOCKED；Gate-0 与独立通过的 Gate-1 是阶段 2–6 的硬门禁；阶段 5 依赖阶段 4 的 Owner 契约发布。
 
-**阶段 4 执行记录，2026-12-07**。受管上传、修订预览、抽取 Job 序号、Apply/Sign 应用入口和 Owner 版本核验已接线。新增真实 OIDC、持久化与对象读取入口的 [HTTP 契约测试](../../../apps/business-api/tests/contract_http.rs)，以及 [OpenAPI 和事件 schema](../../../openapi.json)。SQLite 与真实 PostgreSQL 已验证 Policy 撤权读写的三种排序和受管文档抽取序号。真实 PostgreSQL 验证了到期上传预约不能提交且可重试回收。固定提交 `6d65a9783f1c022fbc851fcaa35313aeef5ff9e8` 独立规格及规范复审均为 **PASS**，通过完整 CI 后开放 S5。S6 整体验收尚未开始。 [检查点审查与关闭条件](../../reviews/2026-12-07-plan0017-s4-checkpoint-review.md)
+**阶段 4 执行记录，2026-12-07**。受管上传、修订预览、抽取 Job 序号、Apply/Sign 应用入口和 Owner 版本核验已接线。新增真实 OIDC、持久化与对象读取入口的 [HTTP 契约测试](../../../apps/business-api/tests/contract_http.rs)，以及 [OpenAPI 和事件 schema](../../../openapi.json)。SQLite 与真实 PostgreSQL 已验证 Policy 撤权读写的三种排序和受管文档抽取序号。真实 PostgreSQL 验证了到期上传预约不能提交且可重试回收。固定提交 `6d65a9783f1c022fbc851fcaa35313aeef5ff9e8` 独立规格及规范复审均为 **PASS**，通过完整 CI 后开放 S5。阶段 5 通过后开始 S6 整体验收。 [检查点审查与关闭条件](../../reviews/2026-12-07-plan0017-s4-checkpoint-review.md)
 
 ## 12. 回滚与完成定义
 
@@ -167,7 +167,7 @@ S1 的独立评审范围为实施契约。各实现阶段按 §11 记录合同�
 - [ ] 固定闭环六步 E2E 在 API/服务层通过；首轮脱敏纯文本/Markdown/JSON 样本与负例均有结果记录。
 - [ ] 五项验收（租户隔离、幂等、版本冲突、已签版本保护、审计追溯）有可复现测试与证据。
 - [ ] API/Event、OpenAPI、Schema、错误码、权限键、迁移清单与本文同步；需要 ADR 的变更已接受。
-- [ ] 前端受门禁工作包完成且 Astryx 门禁与 Chromium 证据齐备；若阶段 5 为 `BLOCKED`，则不得宣称含 UI 的合同端到端闭环完成，并在 DoD 中记录 `BLOCKED` 项与 Owner 承诺。
+- [x] 前端受门禁工作包完成且 Astryx 门禁与 Chromium 证据齐备；若阶段 5 为 `BLOCKED`，则不得宣称含 UI 的合同端到端闭环完成，并在 DoD 中记录 `BLOCKED` 项与 Owner 承诺。
 - [x] Gate-0 与 Gate-1 均通过，计划转为 Active。
 - [ ] S6 固定候选通过独立验收后标记 Accepted Candidate。
 

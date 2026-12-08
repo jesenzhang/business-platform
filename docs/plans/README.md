@@ -24,7 +24,7 @@ plans/
 
 ## 当前计划与顺序
 
-1. [PLAN-0017 Contract Business Vertical Slice](current/PLAN-0017-contract-business-vertical-slice.md) **Active，2026-12-04**。S2–S4 通过独立复审及固定提交 CI，S5 实施中。闭环为 Contract List/Detail → Document Revision → Extraction/Evidence → Human Review → Apply Candidate → Contract Version Update。前置 PLAN-0013 已集成。与 PLAN-0014 并行推进。
+1. [PLAN-0017 Contract Business Vertical Slice](current/PLAN-0017-contract-business-vertical-slice.md) **Active，2026-12-04**。S2–S5 通过独立复审及固定提交 CI，S6 验收中。闭环为 Contract List/Detail → Document Revision → Extraction/Evidence → Human Review → Apply Candidate → Contract Version Update。前置 PLAN-0013 已集成。与 PLAN-0014 并行推进。
 2. [PLAN-0014 Reference Conformance and R2 Module Readiness](current/PLAN-0014-reference-conformance-and-r2-module-readiness.md)：**Active / Review-first / R2 BLOCKED**。按固定主干逐项甄别和验证安全与正确性成果。PR #20 保留作历史证据。[S0 分支处置](../reports/2026-12-04-S0-MAINLINE-BASELINE.md#分支与-pr-处置)
 3. [PLAN-0006 Enterprise AI Workspace Foundation](current/PLAN-0006-enterprise-ai-workspace-foundation.md)：Proposed / Revision 1 / BLOCKED。PLAN-0013 已 Integrated，仍需等待首个 Contract 真实切片完成后，交付 Workspace/Turn/AgentRun、Compiled Tool Catalog、Capability、Observation 和只读业务助手。
 4. 后续依次考虑 Knowledge/Evidence Projection、Analytics/Semantic Runtime、Approval/Finance/Legal 跨上下文切片；Platform Module Runtime、Marketplace、动态插件、Generated App Sandbox 不作为近期优先项。

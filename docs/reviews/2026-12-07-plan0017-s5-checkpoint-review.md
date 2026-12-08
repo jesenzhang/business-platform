@@ -25,3 +25,9 @@
 ## `93f2b54` 复审与真实浏览器失败
 
 固定提交 `93f2b544c26880beb7fc609239950de421490282` 的独立规格与独立规范复审均为 **PASS**，严格安全作业通过。真实 Chromium 作业仍为 **FAIL**。浏览器以真实 API 完成草稿、上传、抽取、Edited 后重试及 Accepted 审阅。在刷新详情时，网络追踪记录首次 Detail 无响应，随后两个 Detail 请求收到 Identity 503。上一候选也出现同类 Identity 503。继续检查 SQLite Identity 的取消和事务释放，关闭条件为回归证明连接可重用以及固定 SHA 的完整 Chromium 门禁通过。 [固定提交 CI](https://github.com/jesenzhang/business-platform/actions/runs/47953817030)
+
+## `431ef0e` SQLite 取消修复
+
+固定提交 `431ef0ed945c62e98d66d3967eedde7fb4f01a51` 的独立规格与独立规范复审均为 **PASS**。单连接实验中，丢弃持有手工事务的连接后，下一次开启事务失败并报告已有事务。由 SQLx 跟踪的事务在相同条件下回滚，后续事务可以提交。Identity 保留 `BEGIN IMMEDIATE`，新增回归验证未提交用户被回滚且同一池可以继续写入。该 SHA 的十项作业全部成功，含真实 Chromium、PostgreSQL 和 MinIO。S5 阶段 **PASS**。 [固定提交 CI](https://github.com/jesenzhang/business-platform/actions/runs/47954689055)
+
+Linux Chromium 门禁 **PASS**。四张截图覆盖证据审阅、Apply 确认、移动端已签署详情与合同列表。真实写入包括 Edited 审阅后刷新与重新抽取、Accepted 审阅后的刷新、部分字段 Apply 和签署后只读。SQLite Identity 两项专项测试均通过。运行序号专项在 SQLite 与新建 PostgreSQL 测试库均通过。Windows 本轮两次浏览器尝试分别因导航和首个控件等待超时而失败，日志保留。 [CI 截图和浏览器结果](https://github.com/jesenzhang/business-platform/actions/runs/47954689055#artifacts)
