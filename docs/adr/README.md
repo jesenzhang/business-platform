@@ -57,6 +57,7 @@ ADR-0006 与 ADR-0007 为历史跳号：经全历史（含所有分支）核查�
 | [`ADR-0026`](ADR-0026-execution-sandbox-as-shared-infrastructure-service.md) | Execution Sandbox as Shared Infrastructure Service | Proposed | 共享执行服务边界，运行时未激活 |
 | [`ADR-0027`](ADR-0027-astryx-frontend-design-system.md) | Astryx 作为前端默认设计系统 | Accepted | 控制台以 Astryx 为默认设计系统，PLAN-0016 已归档 |
 | [`ADR-0030`](ADR-0030-contract-source-and-apply-authority.md) | 合同来源控制与候选应用权限 | Accepted | 受管来源路径、合同签署权限、Confirm 与正式写入的权威边界 |
+| [`ADR-0031`](ADR-0031-contract-outbox-jetstream.md) | 合同 Outbox 发布到 JetStream | Proposed | 受控主题、持久确认、租约恢复与消费者去重 |
 
 PLAN-0014 PR #20 草稿中的同号 `ADR-0027` 与主干 Astryx 决策冲突。草稿的 `ADR-0028` 和 `ADR-0029` 也只存在于分支，在分配新编号前需要纳入全 refs 核查。迁移前的编号处置见 [S0 事实基线](../reports/2026-12-04-S0-MAINLINE-BASELINE.md)。
 

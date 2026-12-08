@@ -108,6 +108,8 @@ Contract 在本地事务中按 `expected_version` 做 CAS，并在条件更新�
 
 受管上传由 Document Owner 发布 `document.contract-source.created.v1`，payload 为 `document_id`、`contract_id` 与 `revision_id`。普通文档沿用 `document.created` v1 契约。准备、预览、拒绝及幂等重放不新发 Contract 事件。每个已提交命令在本地事务生成冻结的一组 event_id。Outbox 允许至少一次投递，重投同 event_id 不造成重复效果。事件按 Confidential 受控访问，仅携带上述引用。审计记录关联原始与执行 request/trace、版本、候选/审阅/修订标识和稳定拒绝码，字段值、正文、nonce、摘要凭据及存储位置不进入审计和事件。拒绝不得伪装为正式业务事件。机器可读定义见 [OpenAPI 的 ContractEventV1 和 ManagedDocumentCreatedV1 schema](../../../openapi.json)。
 
+合同事件的 Worker 接线、JetStream 主题、确认和回滚见 [ADR-0031](../../adr/ADR-0031-contract-outbox-jetstream.md)。
+
 ## 验收与回滚
 
 - S2 用纯 Domain 以及 Application Fake Port 证明状态、签署、重复及候选检查语义。S3 执行 PostgreSQL 真库契约（CAS、审计/Outbox 同事务、并发幂等）与 SQLite 单进程行为一致性。PostgreSQL 延用部署共享 `migrations/` 运行目录，只增同目录的新 owner 迁移。SQLite 按 Context 保留各自适配器的本地目录与单进程写入边界。保持既有迁移字节、校验清单历史项和历史数据可读。

@@ -1,6 +1,7 @@
 //! Durable business worker for the fixed document-processing pipeline.
 
 mod config;
+mod contract_outbox;
 mod metrics;
 
 use std::sync::{
@@ -305,6 +306,8 @@ async fn main() -> anyhow::Result<()> {
         None => None,
     };
     let storage = build_storage(&config.storage).await?;
+    let (outbox_stop, outbox_shutdown) = tokio::sync::watch::channel(false);
+    let mut outbox_task = None;
 
     let (execution, queries, documents, managed, upload_cleanup) =
         match config.database.backend {
@@ -340,6 +343,18 @@ async fn main() -> anyhow::Result<()> {
                     .max_connections(config.concurrency.max(1))
                     .connect(url.expose())
                     .await?;
+                if let Some(broker) = config.contract_outbox.clone() {
+                    let store = messaging::ReliableOutbox::new(
+                        pool.clone(),
+                        config.worker_id.clone(),
+                        contract_outbox::LEASE,
+                    );
+                    outbox_task = Some(tokio::spawn(contract_outbox::run(
+                        store,
+                        broker,
+                        outbox_shutdown,
+                    )));
+                }
                 let processing = Arc::new(
                     document_processing_postgres::PostgresProcessingStore::new(pool.clone()),
                 );
@@ -375,6 +390,7 @@ async fn main() -> anyhow::Result<()> {
         tokio::select! {
             shutdown_result = &mut shutdown => {
                 shutdown_result?;
+                let _ = outbox_stop.send(true);
                 tracing::info!(worker_id = %config.worker_id, "business-worker graceful shutdown");
                 break;
             }
@@ -439,6 +455,9 @@ async fn main() -> anyhow::Result<()> {
         if let Err(error) = joined {
             tracing::error!(worker_id = %config.worker_id, error = %error, "processing task join failed during graceful drain");
         }
+    }
+    if let Some(task) = outbox_task {
+        task.await?;
     }
     Ok(())
 }
