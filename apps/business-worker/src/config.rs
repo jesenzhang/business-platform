@@ -93,7 +93,42 @@ pub struct BusinessWorkerConfig {
     #[serde(default)]
     pub ai_mode: AiMode,
     #[serde(default)]
+    pub contract_outbox: Option<ContractOutboxConfig>,
+    #[serde(default)]
     pub observability: ObservabilityConfig,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ContractOutboxConfig {
+    pub url: SecretUrl,
+    pub token: Option<Secret<String>>,
+}
+
+impl ContractOutboxConfig {
+    fn validate(&self, is_production: bool) -> Result<(), String> {
+        let url = url::Url::parse(self.url.expose()).map_err(|_| "invalid contract Outbox URL")?;
+        let local = matches!(url.host_str(), Some("127.0.0.1" | "[::1]"));
+        if !matches!(url.scheme(), "nats" | "tls")
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+            || !matches!(url.path(), "" | "/")
+            || url.host_str().is_none()
+        {
+            return Err("invalid contract Outbox URL".to_owned());
+        }
+        if (is_production || !local)
+            && (url.scheme() != "tls"
+                || self
+                    .token
+                    .as_ref()
+                    .is_none_or(|token| token.expose().trim().is_empty()))
+        {
+            return Err("contract Outbox requires TLS and broker authentication".to_owned());
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -154,6 +189,12 @@ impl BusinessWorkerConfig {
         }
         if sqlite && self.env == RuntimeEnvironment::Production {
             return Err("SQLite is local-only and cannot be used in production".to_string());
+        }
+        if let Some(outbox) = &self.contract_outbox {
+            if sqlite {
+                return Err("contract Outbox relay requires PostgreSQL".to_owned());
+            }
+            outbox.validate(self.env == RuntimeEnvironment::Production)?;
         }
         if self.max_content_bytes == 0 {
             return Err("max_content_bytes must be positive".to_string());
@@ -276,6 +317,34 @@ mod tests {
         assert!(config.validate().is_ok());
     }
 
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn contract_outbox_requires_postgres_and_protects_remote_broker_credentials() {
+        let local = ContractOutboxConfig {
+            url: SecretUrl::parse("nats://127.0.0.1:4222").expect("loopback fixture"),
+            token: None,
+        };
+        assert!(local.validate(false).is_ok());
+        assert!(local.validate(true).is_err());
+        let remote = ContractOutboxConfig {
+            url: SecretUrl::parse("nats://broker.example.test:4222").expect("remote fixture"),
+            token: Some(Secret::new("fixture-token".to_owned())),
+        };
+        assert!(remote.validate(false).is_err());
+        let sqlite = BusinessWorkerConfig {
+            database: WorkerDatabaseConfig {
+                backend: WorkerDatabaseBackend::Sqlite,
+                ..WorkerDatabaseConfig::default()
+            },
+            contract_outbox: Some(local),
+            ..BusinessWorkerConfig::default_for_test()
+        };
+        assert_eq!(
+            sqlite.validate().err().as_deref(),
+            Some("contract Outbox relay requires PostgreSQL")
+        );
+    }
+
     impl BusinessWorkerConfig {
         fn default_for_test() -> Self {
             Self {
@@ -290,6 +359,7 @@ mod tests {
                 max_content_bytes: 1024,
                 test_step_delay_millis: 0,
                 ai_mode: AiMode::Inline,
+                contract_outbox: None,
                 observability: ObservabilityConfig::default(),
             }
         }

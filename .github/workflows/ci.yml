@@ -243,6 +243,24 @@ jobs:
           docker run --network host --rm --entrypoint /usr/bin/sh openebs/minio:RELEASE.2024-12-18T13-15-44Z -c "mc alias set local http://127.0.0.1:9000 minioadmin minioadmin && mc mb --ignore-existing local/contract-test-bucket && mc anonymous set none local/contract-test-bucket"
       - name: Apply migrations
         run: cargo run -p migration -- --backend postgres up
+      - name: Recover Contract Outbox through real PostgreSQL and JetStream
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          archive=nats-server-v2.14.10-linux-amd64.tar.gz
+          curl --fail --silent --show-error --location --retry 3 \
+            "https://github.com/nats-io/nats-server/releases/download/v2.14.10/$archive" -o "$work/$archive"
+          printf '%s  %s\n' 464f118a8aecf293e405514c1ab2c197a5d9209e58e36a5d05ad9577e5ee9b99 "$work/$archive" | sha256sum --check
+          tar -xzf "$work/$archive" -C "$work"
+          "$work/nats-server-v2.14.10-linux-amd64/nats-server" -js -a 127.0.0.1 -p 4229 -sd "$work/jetstream" >"$work/nats.log" 2>&1 &
+          broker=$!
+          trap 'kill "$broker" 2>/dev/null || true; wait "$broker" 2>/dev/null || true' EXIT
+          timeout 15 bash -c 'until (echo > /dev/tcp/127.0.0.1/4229) 2>/dev/null; do sleep 0.25; done'
+          PGPASSWORD=postgres createdb -h localhost -U postgres bp_contract_outbox
+          CONTRACT_OUTBOX_TEST_DATABASE_URL=postgres://postgres:postgres@localhost:5432/bp_contract_outbox \
+          CONTRACT_OUTBOX_TEST_NATS_URL=nats://127.0.0.1:4229 \
+          CONTRACT_OUTBOX_TEST_STORAGE="$work/objects" \
+            cargo test --locked -p business-worker --test contract_outbox -- --include-ignored --nocapture
       - name: Run real infrastructure and E2E tests
         run: |
           cargo test -p document-sqlite --all-features
