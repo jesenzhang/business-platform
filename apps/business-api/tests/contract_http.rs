@@ -101,23 +101,40 @@ async fn upload_fixture(
 
 #[tokio::test]
 async fn managed_upload_replays_exact_revision_and_legacy_reads_enforce_scope() {
-    exercise_contract_http(sqlite_app(Some(ROOT)).await, false).await;
+    exercise_contract_http(sqlite_app(Some(ROOT)).await, WorkerMode::None).await;
 }
 
 #[tokio::test]
 #[ignore = "requires a dedicated PostgreSQL database via DATABASE_URL; real infrastructure CI runs it"]
 async fn postgres_http_enforces_managed_source_visibility() {
-    exercise_contract_http(harness::postgres_app(Some(ROOT)).await, false).await;
+    exercise_contract_http(harness::postgres_app(Some(ROOT)).await, WorkerMode::None).await;
 }
 
 #[tokio::test]
 #[ignore = "requires the real business-worker, business-cli and agent-adapter binaries via the PLAN0017_TEST environment"]
 async fn real_inline_worker_review_apply_and_sign() {
-    exercise_contract_http(sqlite_app(Some(ROOT)).await, true).await;
+    exercise_contract_http(sqlite_app(Some(ROOT)).await, WorkerMode::InlineSqlite).await;
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated PostgreSQL, MinIO and four built PLAN0017_TEST binaries; infrastructure CI runs it"]
+async fn real_postgres_minio_separate_workers_review_apply_and_sign() {
+    exercise_contract_http(
+        harness::postgres_minio_app(Some(ROOT)).await,
+        WorkerMode::SeparatePostgres,
+    )
+    .await;
+}
+
+#[derive(Clone, Copy)]
+enum WorkerMode {
+    None,
+    InlineSqlite,
+    SeparatePostgres,
 }
 
 #[allow(clippy::too_many_lines)]
-async fn exercise_contract_http(app: TestApp, with_worker: bool) {
+async fn exercise_contract_http(app: TestApp, mode: WorkerMode) {
     create_membership(&app, READER, "create-metadata-reader").await;
     let editor = grant(
         &app,
@@ -374,7 +391,7 @@ async fn exercise_contract_http(app: TestApp, with_worker: bool) {
     assert_eq!(data(&verified)["valid"], true);
     let (status, denied) = post_as(&app, verify, READER, json!({}), "verify-hidden-chain").await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
-    if with_worker {
+    if !matches!(mode, WorkerMode::None) {
         create_membership(&app, REVIEWER, "create-fixture-reviewer").await;
         grant(
             &app,
@@ -402,10 +419,19 @@ async fn exercise_contract_http(app: TestApp, with_worker: bool) {
         )
         .await;
         verify_legacy_clients(&app, document).await;
-        let _worker = InlineWorker::start(&app);
-        recover_interrupted_upload(&app, contract, document, revision).await;
+        let _workers = match mode {
+            WorkerMode::InlineSqlite => vec![TestWorker::start_inline(&app)],
+            WorkerMode::SeparatePostgres => vec![
+                TestWorker::start_separate("BUSINESS_WORKER", "PLAN0017_TEST_BUSINESS_WORKER_BIN"),
+                TestWorker::start_separate("AI_WORKER", "PLAN0017_TEST_AI_WORKER_BIN"),
+            ],
+            WorkerMode::None => unreachable!("worker branch requires a worker"),
+        };
+        if matches!(mode, WorkerMode::InlineSqlite) {
+            recover_interrupted_upload(&app, contract, document, revision).await;
+        }
         approve_and_sign(&app, contract, document, job, &editor).await;
-        verify_other_frozen_fixtures(&app, organization).await;
+        verify_other_frozen_fixtures(&app, organization, mode).await;
     } else {
         let (status, cancelled) = post_as(
             &app,
@@ -621,10 +647,10 @@ async fn recover_interrupted_upload(
     );
 }
 
-struct InlineWorker(std::process::Child);
+struct TestWorker(std::process::Child);
 
-impl InlineWorker {
-    fn start(app: &TestApp) -> Self {
+impl TestWorker {
+    fn start_inline(app: &TestApp) -> Self {
         let program =
             std::env::var_os("PLAN0017_TEST_BUSINESS_WORKER_BIN").expect("path to built worker");
         let (database, storage) = app.sqlite_worker_paths();
@@ -640,9 +666,46 @@ impl InlineWorker {
             .expect("launch real business worker");
         Self(child)
     }
+
+    fn start_separate(prefix: &str, binary_env: &str) -> Self {
+        let program = std::env::var_os(binary_env).expect("path to built worker");
+        let database = std::env::var_os("DATABASE_URL").expect("dedicated PostgreSQL database");
+        let mut command = std::process::Command::new(program);
+        for (key, value) in [
+            ("ENV", "development".to_owned()),
+            ("DATABASE__BACKEND", "postgres".to_owned()),
+            ("STORAGE__BACKEND", "s3".to_owned()),
+            (
+                "STORAGE__ENDPOINT",
+                harness::minio_setting("MINIO_ENDPOINT", "http://127.0.0.1:9000"),
+            ),
+            (
+                "STORAGE__BUCKET",
+                harness::minio_setting("MINIO_BUCKET", "contract-test-bucket"),
+            ),
+            (
+                "STORAGE__ACCESS_KEY",
+                harness::minio_setting("MINIO_ACCESS_KEY", "minioadmin"),
+            ),
+            (
+                "STORAGE__SECRET_KEY",
+                harness::minio_setting("MINIO_SECRET_KEY", "minioadmin"),
+            ),
+            ("CONCURRENCY", "2".to_owned()),
+        ] {
+            command.env(format!("{prefix}__{key}"), value);
+        }
+        command.env(format!("{prefix}__DATABASE__URL"), database);
+        if prefix == "BUSINESS_WORKER" {
+            command.env("BUSINESS_WORKER__AI_MODE", "separate");
+        } else {
+            command.env("AI_WORKER__AI_PROVIDER__MODE", "deterministic");
+        }
+        Self(command.spawn().expect("launch real separate worker"))
+    }
 }
 
-impl Drop for InlineWorker {
+impl Drop for TestWorker {
     fn drop(&mut self) {
         let _ = self.0.kill();
         let _ = self.0.wait();
@@ -867,7 +930,7 @@ struct FrozenFixture {
     expected: Option<(&'static str, &'static str, &'static str, u32, u32)>,
 }
 
-async fn verify_other_frozen_fixtures(app: &TestApp, organization: Uuid) {
+async fn verify_other_frozen_fixtures(app: &TestApp, organization: Uuid, mode: WorkerMode) {
     for fixture in [
         FrozenFixture {
             filename: "markdown-valid.md",
@@ -910,11 +973,16 @@ async fn verify_other_frozen_fixtures(app: &TestApp, organization: Uuid) {
             expected: None,
         },
     ] {
-        verify_fixture_apply(app, organization, &fixture).await;
+        verify_fixture_apply(app, organization, &fixture, mode).await;
     }
 }
 
-async fn verify_fixture_apply(app: &TestApp, organization: Uuid, fixture: &FrozenFixture) {
+async fn verify_fixture_apply(
+    app: &TestApp,
+    organization: Uuid,
+    fixture: &FrozenFixture,
+    mode: WorkerMode,
+) {
     let label = fixture.filename;
     let contract = create_contract(app, organization, &format!("create-{label}")).await;
     let content = fixture.content.replace("\r\n", "\n");
@@ -967,6 +1035,7 @@ async fn verify_fixture_apply(app: &TestApp, organization: Uuid, fixture: &Froze
                 candidate,
                 version,
                 &content,
+                mode,
             )
             .await;
         }
@@ -1013,6 +1082,7 @@ async fn verify_fixture_apply(app: &TestApp, organization: Uuid, fixture: &Froze
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn reject_superseded_document_source(
     app: &TestApp,
     applications: &str,
@@ -1021,9 +1091,9 @@ async fn reject_superseded_document_source(
     candidate: Uuid,
     version: i64,
     content: &str,
+    mode: WorkerMode,
 ) {
-    use document::domain::DocumentRepository;
-    use object_storage::{LocalStorageClient, ObjectKey, ObjectStorageClient};
+    use object_storage::ObjectKey;
     use sha2::{Digest, Sha256};
 
     let (status, prepared) = post_as(app, applications, ROOT, json!({"job_id":job,"candidate_id":candidate,"candidate_version":version,"selected_fields":["title"],"expected_version":2}), "prepare-before-doc-replacement").await;
@@ -1033,11 +1103,7 @@ async fn reject_superseded_document_source(
     let (status, preview) = get_as(app, &preview_uri, ROOT).await;
     assert_eq!(status, StatusCode::OK, "{preview}");
 
-    let (url, path) = app.sqlite_worker_paths();
-    let pool = document_sqlite::connect(&url, 1)
-        .await
-        .expect("Document owner pool");
-    let owner = document_sqlite::SqliteCreateDocumentUnitOfWork::new(pool);
+    let (owner, storage) = test_document_owner(app, mode).await;
     let mut document = owner
         .load(app.tenant, document_id)
         .await
@@ -1051,9 +1117,6 @@ async fn reject_superseded_document_source(
             Some(hex::encode(Sha256::digest(content))),
         )
         .expect("new immutable revision");
-    let storage = LocalStorageClient::new(path)
-        .await
-        .expect("fixture storage");
     let key = ObjectKey::new(replacement.source_object_ref()).expect("new revision key");
     storage
         .put_object(
@@ -1077,4 +1140,48 @@ async fn reject_superseded_document_source(
     .await;
     assert_eq!(status, StatusCode::CONFLICT, "{rejected}");
     assert_eq!(rejected["code"], "CONTENT_REVISION_MISMATCH");
+}
+
+async fn test_document_owner(
+    app: &TestApp,
+    mode: WorkerMode,
+) -> (
+    Box<dyn document::domain::DocumentRepository>,
+    Box<dyn object_storage::ObjectStorageClient>,
+) {
+    match mode {
+        WorkerMode::InlineSqlite => {
+            let (url, path) = app.sqlite_worker_paths();
+            let pool = document_sqlite::connect(&url, 1)
+                .await
+                .expect("Document owner pool");
+            (
+                Box::new(document_sqlite::SqliteCreateDocumentUnitOfWork::new(pool)),
+                Box::new(
+                    object_storage::LocalStorageClient::new(path)
+                        .await
+                        .expect("fixture storage"),
+                ),
+            )
+        }
+        WorkerMode::SeparatePostgres => {
+            let url = std::env::var("DATABASE_URL").expect("dedicated PostgreSQL database");
+            let pool = sqlx::PgPool::connect(&url)
+                .await
+                .expect("Document owner pool");
+            (
+                Box::new(document_postgres::PostgresCreateDocumentUnitOfWork::new(
+                    pool,
+                )),
+                Box::new(object_storage::S3Client::new(
+                    &harness::minio_setting("MINIO_ENDPOINT", "http://127.0.0.1:9000"),
+                    &harness::minio_setting("MINIO_ACCESS_KEY", "minioadmin"),
+                    &harness::minio_setting("MINIO_SECRET_KEY", "minioadmin"),
+                    &harness::minio_setting("MINIO_BUCKET", "contract-test-bucket"),
+                    "us-east-1",
+                )),
+            )
+        }
+        WorkerMode::None => unreachable!("requires a processing worker"),
+    }
 }

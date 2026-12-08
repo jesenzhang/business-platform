@@ -284,8 +284,10 @@ jobs:
           cargo test -p business-api --test e2e_admin_bootstrap_postgres --all-features -- --include-ignored --test-threads=1
           cargo test -p ai-worker --all-features
           cargo test -p business-worker --all-features
-          cargo build -p business-worker -p business-cli -p agent-adapter --all-features
+          cargo build -p business-worker -p ai-worker -p business-cli -p agent-adapter --all-features
           PLAN0017_TEST_BUSINESS_WORKER_BIN="$PWD/target/debug/business-worker" PLAN0017_TEST_BUSINESS_CLI_BIN="$PWD/target/debug/business-cli" PLAN0017_TEST_AGENT_ADAPTER_BIN="$PWD/target/debug/agent-adapter" cargo test -p business-api --test contract_http --all-features real_inline_worker_review_apply_and_sign -- --include-ignored --test-threads=1
+          PGPASSWORD=postgres createdb -h localhost -U postgres bp_contract_combined
+          DATABASE_URL=postgres://postgres:postgres@localhost:5432/bp_contract_combined PLAN0017_TEST_BUSINESS_WORKER_BIN="$PWD/target/debug/business-worker" PLAN0017_TEST_AI_WORKER_BIN="$PWD/target/debug/ai-worker" PLAN0017_TEST_BUSINESS_CLI_BIN="$PWD/target/debug/business-cli" PLAN0017_TEST_AGENT_ADAPTER_BIN="$PWD/target/debug/agent-adapter" cargo test -p business-api --test contract_http --all-features real_postgres_minio_separate_workers_review_apply_and_sign -- --include-ignored --test-threads=1
           cargo test -p business-worker --test postgres_minio_processing --all-features -- --include-ignored --test-threads=1
           bash scripts/test-postgres-minio-multiprocess.sh
       - name: Backup/restore drill selftest (path guards, cleanup ownership)

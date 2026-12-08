@@ -189,16 +189,34 @@ async function prepareSource(contract) {
   return { ...contract, path, jobPath: `/processing-jobs/${job.job_id}`, jobId: job.job_id, version: linked.aggregate_version }
 }
 
-async function reviewedCandidate(contract, worker) {
+function launchWorker(overrides = {}) {
+  return launch('business-worker', {
+    BUSINESS_WORKER__ENV: 'development',
+    BUSINESS_WORKER__DATABASE__BACKEND: 'postgres',
+    BUSINESS_WORKER__DATABASE__URL: database,
+    BUSINESS_WORKER__STORAGE__BACKEND: 'local',
+    BUSINESS_WORKER__STORAGE__BASE_DIR: storage,
+    BUSINESS_WORKER__CONCURRENCY: String(workerConcurrency),
+    BUSINESS_WORKER__AI_MODE: 'inline',
+    BUSINESS_WORKER__POLL_INTERVAL_MILLIS: '50',
+    ...overrides,
+  })
+}
+
+async function waitForCandidate(contract, worker, timeout = 180_000) {
   const { tenant, jobPath } = contract
-  const candidate = await until('Durable extraction', 180_000, async () => {
+  return until('Durable extraction', timeout, async () => {
     if (worker.failed()) throw new Error('Business worker exited')
     const job = await request(tenant, 'GET', jobPath)
     if (['failed', 'cancelled', 'rejected'].includes(job.status)) throw new Error(`Extraction terminal status ${job.status}`)
     if (job.status !== 'waiting_for_review') return null
     return request(tenant, 'GET', `${jobPath}/candidate`)
   })
-  await request(tenant, 'POST', `${jobPath}/review`, { candidate_version: candidate.version, decision: 'accepted' })
+}
+
+async function reviewedCandidate(contract, worker) {
+  const candidate = await waitForCandidate(contract, worker)
+  await request(contract.tenant, 'POST', `${contract.jobPath}/review`, { candidate_version: candidate.version, decision: 'accepted' })
   return { ...contract, candidate }
 }
 
@@ -235,6 +253,89 @@ async function measure(name, items, operation, threshold) {
   console.log(`${name}: p95 ${p95.toFixed(2)} ms, ${failures} failed, limit ${threshold} ms`)
 }
 
+async function verifyTenantList(tenant, contracts) {
+  const remaining = new Map(contracts.map(({ id, fixture, index }) => [id, {
+    title: fixture.fields.title,
+    versionNo: index < samples + warmups ? 2 : 1,
+  }]))
+  let cursor
+  do {
+    const query = new URLSearchParams({ page_size: '100' })
+    if (cursor) query.set('cursor', cursor)
+    const page = await request(tenant, 'GET', `/contracts?${query}`)
+    for (const item of page.items) {
+      const expected = remaining.get(item.contract_id)
+      assert.ok(expected, 'List contains an unexpected or repeated contract after restart')
+      assert.equal(item.version_no, expected.versionNo)
+      assert.equal(item.title, expected.title)
+      remaining.delete(item.contract_id)
+    }
+    cursor = page.next_cursor
+    if (cursor) assert.ok(page.items.length > 0, 'Cursor did not advance the recovered list')
+  } while (cursor)
+  assert.equal(remaining.size, 0, 'List omitted committed contracts after restart')
+}
+
+async function verifyRecoveredHistory({ tenant, id, fixture, index }) {
+  const path = `/contracts/${id}`
+  const applied = index < samples + warmups
+  const expected = [
+    { version_no: 1, fields: applied ? { ...fixture.fields, title: `Draft ${fixture.fields.title}` } : fixture.fields },
+  ]
+  if (applied) expected.unshift({ version_no: 2, fields: fixture.fields })
+  const detail = await request(tenant, 'GET', path)
+  assert.equal(detail.contract_id, id)
+  assert.equal(detail.version_no, expected[0].version_no)
+  assert.deepEqual(detail.fields, expected[0].fields)
+  const history = await request(tenant, 'GET', `${path}/versions`)
+  assert.ok(!history.next_cursor, 'Unexpected extra versions after restart')
+  assert.deepEqual(history.items.map(({ version_no, fields }) => ({ version_no, fields })), expected)
+}
+
+async function recoverApi(tenants, contracts, reviewed, preparations) {
+  const probes = await Promise.all(tenants.map(async (tenant) => {
+    const index = reviewed.findIndex((contract) => contract.tenant === tenant)
+    const committed = reviewed[index]
+    const before = await request(tenant, 'GET', committed.path)
+    assert.equal(before.fields.title, committed.fixture.fields.title)
+    return { tenant, path: committed.path, before, replay: preparations[index] }
+  }))
+  const start = performance.now()
+  await Promise.all(tenants.map((tenant) => stop(tenant.child)))
+  await Promise.all(probes.map(async ({ tenant, path, before, replay }) => {
+    await startTenant(tenant)
+    assert.deepEqual(await request(tenant, 'GET', path), before)
+    assert.equal((await request(tenant, 'POST', replay.path, replay.body, replay.key)).version_no, 2)
+  }))
+  const milliseconds = performance.now() - start
+  evidence.recovery.api = { milliseconds, threshold: 60_000, restartedApis: tenants.length, idemReplay: true }
+  await Promise.all(tenants.map((tenant) => verifyTenantList(tenant, contracts.filter((contract) => contract.tenant === tenant))))
+  successes(await parallel(contracts, concurrency, verifyRecoveredHistory), 'Verify committed detail and history after restart')
+  evidence.recovery.api.verifiedContracts = contracts.length
+  evidence.recovery.api.verifiedVersions = contracts.length + reviewed.length
+  evidence.recovery.api.readsWithWorkerStopped = true
+  assert.ok(milliseconds <= 60_000, 'API recovery exceeded 60 seconds')
+}
+
+async function recoverWorker(contract) {
+  const source = await prepareSource(contract)
+  const lease = { BUSINESS_WORKER__LEASE_DURATION_SECS: '10', BUSINESS_WORKER__HEARTBEAT_INTERVAL_SECS: '1' }
+  const first = launchWorker({ ...lease, BUSINESS_WORKER__WORKER_ID: randomUUID(), BUSINESS_WORKER__TEST_STEP_DELAY_MILLIS: '5000' })
+  await until('Crash probe leased by original worker', 20_000, async () => {
+    if (first.failed()) throw new Error('Original crash-probe worker exited before taking the lease')
+    const job = await request(source.tenant, 'GET', source.jobPath)
+    return job.status === 'running'
+  })
+  const start = performance.now()
+  await stop(first)
+  const replacement = launchWorker({ ...lease, BUSINESS_WORKER__WORKER_ID: randomUUID() })
+  const candidate = await waitForCandidate(source, replacement, 45_000)
+  assert.equal(candidate.job_id, source.jobId)
+  assert.equal(candidate.payload.title, source.fixture.fields.title)
+  evidence.recovery.extractionWorker = { milliseconds: performance.now() - start, killedDuringLease: true, sameJobRecovered: true }
+  await stop(replacement)
+}
+
 try {
   evidence.build.apiSha256 = await binaryHash('business-api')
   evidence.build.workerSha256 = await binaryHash('business-worker')
@@ -255,16 +356,7 @@ try {
     return { ...input, id: contract_id }
   }), 'Create dataset')
   console.log(`Created ${contracts.length} contracts`)
-  const worker = launch('business-worker', {
-    BUSINESS_WORKER__ENV: 'development',
-    BUSINESS_WORKER__DATABASE__BACKEND: 'postgres',
-    BUSINESS_WORKER__DATABASE__URL: database,
-    BUSINESS_WORKER__STORAGE__BACKEND: 'local',
-    BUSINESS_WORKER__STORAGE__BASE_DIR: storage,
-    BUSINESS_WORKER__CONCURRENCY: String(workerConcurrency),
-    BUSINESS_WORKER__AI_MODE: 'inline',
-    BUSINESS_WORKER__POLL_INTERVAL_MILLIS: '50',
-  })
+  const worker = launchWorker()
   const sources = successes(await parallel(contracts.slice(0, samples + warmups), 16, prepareSource), 'Create source and job')
   const reviewed = successes(await parallel(sources, 16, (contract) => reviewedCandidate(contract, worker)), 'Extract and review')
   const preparations = successes(await parallel(reviewed, 20, prepareApply), 'Prepare and preview')
@@ -275,26 +367,8 @@ try {
   await measure('List', contracts, ({ tenant }) => request(tenant, 'GET', '/contracts?page_size=25'), 300)
   await measure('Detail', contracts, ({ tenant, id }) => request(tenant, 'GET', `/contracts/${id}`), 200)
 
-  const committed = reviewed[0]
-  const before = await request(committed.tenant, 'GET', committed.path)
-  const versions = await request(committed.tenant, 'GET', `${committed.path}/versions`)
-  assert.equal(before.fields.title, committed.fixture.fields.title)
-  assert.equal(versions.items.length, 2)
-  const start = performance.now()
-  await Promise.all(tenants.map((tenant) => stop(tenant.child)))
-  await Promise.all(tenants.map(startTenant))
-  const after = await request(committed.tenant, 'GET', committed.path)
-  assert.deepEqual(after, before)
-  const replay = preparations[0]
-  assert.equal((await request(replay.tenant, 'POST', replay.path, replay.body, replay.key)).version_no, 2)
-  const milliseconds = performance.now() - start
-  successes(await parallel(reviewed, concurrency, async ({ tenant, path, fixture }) => {
-    const detail = await request(tenant, 'GET', path)
-    assert.equal(detail.version_no, 2)
-    assert.deepEqual(detail.fields, fixture.fields)
-  }), 'Read all applied versions after restart')
-  evidence.recovery = { milliseconds, threshold: 60_000, verifiedContracts: reviewed.length, idemReplay: true, workerStopped: true }
-  assert.ok(milliseconds <= 60_000, 'API recovery exceeded 60 seconds')
+  await recoverApi(tenants, contracts, reviewed, preparations)
+  await recoverWorker(contracts[samples + warmups])
   assert.ok(Object.values(evidence.operations).every(({ pass }) => pass), 'Contract performance threshold missed')
 } catch (error) {
   evidence.failure = error.message

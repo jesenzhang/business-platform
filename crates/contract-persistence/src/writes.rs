@@ -54,7 +54,6 @@ pub(crate) async fn commit(pool: &Pool, command: Commit) -> Result<Replay, Error
         None,
         now,
     )?;
-    tx.audit(&audit_event).await?;
     for event in &command.events {
         if event.target != metadata.target {
             return Err(Error::Unavailable);
@@ -65,6 +64,9 @@ pub(crate) async fn commit(pool: &Pool, command: Commit) -> Result<Replay, Error
             .map_or(request.request_id, |origin| origin.request_id);
         outbox(&mut tx, event, request, correlation, now).await?;
     }
+    // Append last so the tenant audit lock does not cover the Outbox writes.
+    // Both records still commit with the aggregate and its idempotency receipt.
+    tx.audit(&audit_event).await?;
     tx.commit().await?;
     Ok(Replay {
         fingerprint: command.key.fingerprint,
