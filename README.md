@@ -22,7 +22,7 @@
 - **Enterprise AI Workspace**：Workspace/Turn/AgentRun/Capability/Observation 尚未实现；现有 MCP adapter 不等于完整 Agent Runtime。
 - Analytics/Semantic Runtime、Knowledge/RAG、通用 Workflow、Generated App Sandbox 尚未实现。
 
-[PLAN-0017 Contract Business Vertical Slice](docs/plans/current/PLAN-0017-contract-business-vertical-slice.md) 已激活。S2–S5 均通过独立复审和固定提交 CI，合同业务已接入 Astryx 控制台，正在进行 S6 验收。PLAN-0014 并行推进质量治理，R2 准入独立判定。PLAN-0006 Revision 1 等待合同切片集成。
+[PLAN-0017 Contract Business Vertical Slice](docs/plans/current/PLAN-0017-contract-business-vertical-slice.md) 已激活。S2–S5 均通过独立复审和固定提交 CI，合同业务已接入 Astryx 控制台，S6 的组合实栈、性能与恢复测试已通过，发布验收仍有阻断。PLAN-0014 并行推进质量治理，R2 准入独立判定。PLAN-0006 Revision 1 等待合同切片集成。
 
 ## 权威文档
 

@@ -50,7 +50,7 @@ A1–A4 是有边界的修复候选，每项从最新主干建独立提交并按
 | 候选 | 独立验证 | 处置 |
 | --- | --- | --- |
 | A1 `2aa4d5cbbe7ba2f757319dfe8c042243e73a58e6` | Draft PR #26 的固定候选 CI 十项通过 | 交付分支以 `ab2d035` 移植同一修复，供 S4 受管上传复用。主干集成待独立处置。 |
-| A3 固定树 `520045bb55ee853df2e228dda22cbedaff6a8285`，基于 A2 `ffce5427f4959161ef1acef10018624682b38726` | 独立复审 PASS。真实 PostgreSQL 与 SQLite 各 5 项通过，验证 Running/AI 取消的用户意图、System 异步终态及 PostgreSQL 封链。定向严格 Clippy 与 Architecture Fitness 通过。 | 保留有界候选及旧证据。真实 PostgreSQL 失败注入、AI 与人工取消的竞争锁序、进程崩溃恢复及候选 CI 为 NOT RUN。独立关闭后再评估迁移，S4 无整分支依赖。 |
+| A3 固定树 `520045bb55ee853df2e228dda22cbedaff6a8285`，基于 A2 `ffce5427f4959161ef1acef10018624682b38726` | 独立复审 PASS。真实 PostgreSQL 与 SQLite 各 5 项通过，验证 Running/AI 取消的用户意图、System 异步终态及 PostgreSQL 封链。定向严格 Clippy 与 Architecture Fitness 通过。2026-12-08 在独立本地分支 `codex/plan-0014-cancellation-facts-repair` 固定为 `d9ea7e3fc092fdd27a0aaf67d84efae2d1e36edf`，提交树与已审阅树一致。 | 保留有界候选及旧证据。真实 PostgreSQL 失败注入、AI 与人工取消的竞争锁序、进程崩溃恢复及候选 CI 为 NOT RUN。独立关闭后再评估迁移，S4 无整分支依赖。 |
 | A4 固定树 `860009293414195738c280523d6dadfa0b6a401f` | 独立复审 PASS。回归先证实 `put_stream` 的 tracing 含 bucket，再验证只记录 `content_length`，修复版 1 项通过。 | S4 受管上传复用同一对象存储写路径，候选中移植本项窄补丁。真实 MinIO 验收、独立完整 CI 与无调用者的 presign 契约为 NOT RUN。 |
 
 R2 准入保持 BLOCKED，关闭条件见下文。各历史 PR 和分支继续保留。

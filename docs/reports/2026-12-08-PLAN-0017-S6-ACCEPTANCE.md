@@ -1,0 +1,32 @@
+# PLAN-0017 S6 验收记录
+
+> 状态 **BLOCKED**，PLAN-0017 保持 Active。主干基线为 `00c0ab53f2d4439a67bc86d998de5f5541262124`。当前 S6 证据候选为 `224c85a1fe2947fed6a226cbc32cfa90e140b5b7`。 [Draft PR #27](https://github.com/jesenzhang/business-platform/pull/27) [固定候选 CI](https://github.com/jesenzhang/business-platform/actions/runs/47999829678)
+
+## 已关闭阶段
+
+- S0 核对主干、历史 PR 和分支。PLAN-0018 的历史性能及具名覆盖仍待复验，归档保持 **BLOCKED**。 [主干事实基线](2026-12-04-S0-MAINLINE-BASELINE.md)
+- S1 冻结合同字段、状态机、来源、权限、HTTP 和事件。S2–S4 已通过固定提交测试和独立复审。 [计划与阶段记录](../plans/current/PLAN-0017-contract-business-vertical-slice.md)
+- S5 固定提交 `431ef0ed945c62e98d66d3967eedde7fb4f01a51` 的十项 CI 和两路独立复审均通过。真实 Chromium 执行了合同写入，证据包含 Edited 分支、刷新、Apply、签署、只读状态和窄屏历史。 [S5 审查记录](../reviews/2026-12-07-plan0017-s5-checkpoint-review.md) [CI 和四张截图](https://github.com/jesenzhang/business-platform/actions/runs/47954689055#artifacts)
+- PLAN-0014 独立推进。A1、A2、A4 已逐项吸收，A3 保留固定树与专项证据，R2 继续 **BLOCKED**。 [成果迁移矩阵](2026-12-04-PLAN-0014-MIGRATION-MATRIX.md)
+
+## S6 验收矩阵
+
+| 门禁 | 当前证据与关闭条件 |
+| --- | --- |
+| Rust、前端、架构、API 和源码安全扫描 | **PASS**。固定候选 `224c85a` 十项 CI 全部通过，包含严格 Clippy、RustSec、Gitleaks、Trivy 文件系统扫描和 Chromium 写入。 [固定候选 CI](https://github.com/jesenzhang/business-platform/actions/runs/47999829678) |
+| 实栈合同 E2E | **PASS**。固定候选的 `real_postgres_minio_separate_workers_review_apply_and_sign` 通过，使用实际 PostgreSQL、MinIO 和两类独立 Worker，AI Worker 使用确定性提取器。执行六个冻结样本及来源、权限、审阅、Apply 和签署负例。并发、幂等与已签版本保护的具名契约门禁同批通过。 [基础设施作业](https://github.com/jesenzhang/business-platform/actions/runs/47999829678/job/147251982222) |
+| PostgreSQL 容量、延迟 | **PASS**。两个租户各 1,000 份合同，并发 50，每类预热 50 次、采样 200 次。首次 Release 的 Apply 612.96 ms 超出 500 ms。缩短租户 Audit 锁的持有范围后，固定候选 Release 的 List p95 46.89 ms、Detail 82.22 ms、Apply 332.64 ms，三项通过，所有请求零错误。 [原始计时和可执行文件 SHA-256](evidence/2026-12-08-plan0017-224c85a-performance.json) |
+| API 崩溃后的合同读与重放 | **PASS**。DI Worker 停止时杀掉并重启两套 API，读取及同键重放耗时 656.51 ms。两租户共 2,000 份合同和 2,250 条版本逐条核对通过。 |
+| 抽取 Worker 租约恢复 | **PASS**。终止已领用任务的 Worker，替代 Worker 在 10.42 秒后为同一 Job 生成预期候选。 |
+| Outbox 发布恢复 | **BLOCKED**。真实 PostgreSQL 能证明事实与合同事务原子持久化，`ReliableOutbox` 契约证明领取与重投。当前组合根没有可观察的真实 `EventPublisher` 发布路径，业务 Worker 恢复后 120 秒门禁无法执行。关闭条件是明确发布目标，复用已有领取及 fencing，使用真实发布器和消费者记录相同 event ID，并在 Worker 中断及恢复后测量。 |
+| 授权真实 AI Provider | **BLOCKED**。当前环境无 `AI_SMOKE_BASE_URL`。新增 smoke 对 TXT、Markdown、JSON 冻结样本检查字段证据，由部署方提供已授权、可达的模型端点和所需访问配置后重跑。真实 Provider 验收与固定样本路径分别记录。 |
+| 许可证、镜像扫描 | Rust 元数据 455 个外部包和 npm 锁定 479 个包均有许可证声明。本轮完成清单检查，仓库未配置许可证准入策略。Trivy 0.74.0 扫描 Linux amd64 测试依赖镜像。PostgreSQL 16.4 为 236 HIGH、24 CRITICAL，MinIO 为 131 HIGH、7 CRITICAL。计数为扫描发现条目。业务发布镜像扫描 **NOT RUN**，待构建并固定镜像摘要后扫描。 |
+| 独立最终验收 | `9a1b6ad` 独立验收 **CHANGES REQUIRED**，发现组合实栈、恢复、Outbox 和真实 Provider 证据缺口。`b6b666b` 因编译失败被拒绝，随后清除了测试构造器和严格 Clippy 问题。`224c85a` 组合接线静态复审 **PASS**，S6 整体验收 **BLOCKED**。 [早期失败 CI](https://github.com/jesenzhang/business-platform/actions/runs/47998843623) |
+
+## 复现入口
+
+- Release 测试先执行 `cargo build --locked --release -p business-api -p business-worker`。为测试提供专用 `CONTRACT_PERF_DATABASE_URL`，设置 `CONTRACT_PERF_SHA` 和 PostgreSQL 版本，再执行 `node scripts/test-contract-performance.mjs`。报告保存原始计时、失败、工作负载、运行配置和二进制 SHA-256。
+- 授权真实 Provider 通过 `cargo test --locked -p ai-worker real_provider_smoke_extracts_verified_contract -- --ignored` 执行，地址、模型和凭据由进程环境传入。日志只记录样本媒体类型和校验结果。
+- 计划保持 Active。固定候选和测试证据随 Draft PR 保存，由独立 reviewer 给出整体验收结论。
+
+镜像扫描绑定 `postgres@sha256:e62fbf9d3e2b49816a32c400ed2dba83e3b361e6833e624024309c35d334b412` 与 `openebs/minio@sha256:bb04e41fc1b876c5f752ea3c5957a73db73a1fb7df49ce6bb95f722f0abfb1ba`。门禁关闭需要确定替代镜像及升级范围，重跑基础设施兼容、备份恢复和镜像扫描，并记录余项处置。
