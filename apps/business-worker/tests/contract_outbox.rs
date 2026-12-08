@@ -89,7 +89,7 @@ impl Workers {
             .env("BUSINESS_WORKER__STORAGE__BACKEND", "local")
             .env("BUSINESS_WORKER__STORAGE__BASE_DIR", &self.storage)
             .env("BUSINESS_WORKER__CONTRACT_OUTBOX__URL", &self.broker_url)
-            .env("BUSINESS_WORKER__OBSERVABILITY__LOG_LEVEL", "info")
+            .env("RUST_LOG", "info")
             .env_remove("BUSINESS_WORKER__CONTRACT_OUTBOX__TEST_PAUSE")
             .stdout(Stdio::from(File::create(&log)?));
         if let Some(pause) = pause {
