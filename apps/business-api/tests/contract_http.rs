@@ -521,7 +521,7 @@ async fn verify_mcp_document(api: &str, bearer: &str, document: Uuid, permitted:
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("MCP fixture port");
     let port = listener.local_addr().expect("MCP fixture address").port();
     drop(listener);
-    let _adapter = InlineWorker(
+    let _adapter = TestWorker(
         std::process::Command::new(binary)
             .env("AGENT_ADAPTER__ENV", "development")
             .env("AGENT_ADAPTER__SERVER__HOST", "127.0.0.1")
