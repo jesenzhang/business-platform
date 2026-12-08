@@ -391,7 +391,10 @@ async fn exercise_contract_http(app: TestApp, mode: WorkerMode) {
     assert_eq!(data(&verified)["valid"], true);
     let (status, denied) = post_as(&app, verify, READER, json!({}), "verify-hidden-chain").await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
-    if !matches!(mode, WorkerMode::None) {
+    if matches!(
+        mode,
+        WorkerMode::InlineSqlite | WorkerMode::SeparatePostgres
+    ) {
         create_membership(&app, REVIEWER, "create-fixture-reviewer").await;
         grant(
             &app,
