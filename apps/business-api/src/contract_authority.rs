@@ -16,11 +16,10 @@ use contract::{
 };
 use document::query::{DocumentStatusView, ManagedDocumentQuery, ManagedDocumentRevision};
 use document_processing::{
-    contract_profile::{verify_contract_suggestions, CONTRACT_FIELDS_V1},
+    contract_profile::verify_contract_suggestions,
     extract_text_artifact,
     ports::{ContractRunQuery, ProcessingJobDetail, ProcessingJobQuery},
     CandidatePayload, ExtractionCandidate, ExtractionRequest, FieldExtractionProfile,
-    ProcessingJobStatus, ReviewDecision,
 };
 use identity::ports::IdentityQueryPort;
 use object_storage::{ObjectKey, ObjectStorageClient};
@@ -81,12 +80,22 @@ impl ContractAuthority {
         target: Target,
         source: DocumentRevisionRef,
     ) -> Result<Option<ProcessingJobDetail>, Error> {
+        self.latest_for_revision(
+            target,
+            source.document_id().get(),
+            source.revision_id().get(),
+        )
+        .await
+    }
+
+    pub(crate) async fn latest_for_revision(
+        &self,
+        target: Target,
+        document_id: Uuid,
+        revision_id: Uuid,
+    ) -> Result<Option<ProcessingJobDetail>, Error> {
         self.runs
-            .latest_contract_run(
-                target.tenant_id,
-                source.document_id().get(),
-                source.revision_id().get(),
-            )
+            .latest_contract_run(target.tenant_id, document_id, revision_id)
             .await
             .map_err(|_| Error::Unavailable)
     }
@@ -158,17 +167,11 @@ impl ContractAuthority {
             .latest(target, source)
             .await?
             .ok_or(Error::CandidateStale)?;
-        let candidate = detail.candidate.as_ref().ok_or(Error::CandidateStale)?;
-        let review = detail.review.as_ref().ok_or(Error::CandidateStale)?;
-        if detail.job.status() != ProcessingJobStatus::Succeeded
-            || detail.job.id() != candidate_ref.job_id().get()
+        let (candidate, review) = detail
+            .accepted_contract_candidate()
+            .ok_or(Error::CandidateStale)?;
+        if detail.job.id() != candidate_ref.job_id().get()
             || !matches_candidate(target, source, candidate_ref, candidate)
-            || candidate.prompt_version != CONTRACT_FIELDS_V1
-            || review.tenant_id != target.tenant_id
-            || review.candidate_id != candidate.id()
-            || review.candidate_version != candidate.version()
-            || review.decision != ReviewDecision::Accepted
-            || review.patch.is_some()
         {
             return Err(Error::CandidateStale);
         }

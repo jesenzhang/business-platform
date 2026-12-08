@@ -218,10 +218,14 @@ async fn exercise_contract_http(app: TestApp, with_worker: bool) {
     let (status, unknown) = get_as(&app, &format!("/api/v1/contracts/{contract}"), READER).await;
     assert_eq!(status, StatusCode::OK, "{unknown}");
     assert!(data(&unknown).get("linked_source").is_none());
+    let latest = format!(
+        "/api/v1/contracts/{contract}/documents/{document}/revisions/{revision}/latest-run"
+    );
     let other_tenant = token(ROOT, Uuid::now_v7(), None);
     for path in [
         format!("/api/v1/contracts/{contract}"),
         format!("/api/v1/documents/{document}"),
+        latest.clone(),
     ] {
         let (status, _) = call(
             app.router.clone(),
@@ -233,6 +237,15 @@ async fn exercise_contract_http(app: TestApp, with_worker: bool) {
             StatusCode::FORBIDDEN | StatusCode::NOT_FOUND
         ));
     }
+    let wrong_revision = format!(
+        "/api/v1/contracts/{contract}/documents/{document}/revisions/{}/latest-run",
+        Uuid::now_v7()
+    );
+    let (status, unknown) = get_as(&app, &wrong_revision, ROOT).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{unknown}");
+    let (status, no_run) = get_as(&app, &latest, ROOT).await;
+    assert_eq!(status, StatusCode::OK, "{no_run}");
+    assert_eq!(no_run.get("data"), Some(&Value::Null));
 
     let preview =
         format!("/api/v1/contracts/{contract}/documents/{document}/revisions/{revision}/preview");
@@ -281,6 +294,9 @@ async fn exercise_contract_http(app: TestApp, with_worker: bool) {
         json!({"run_no": 1, "review_decision": null, "apply_eligible": false})
     );
     let job = uuid(data(&queued), "job_id");
+    let (status, latest_job) = get_as(&app, &latest, ROOT).await;
+    assert_eq!(status, StatusCode::OK, "{latest_job}");
+    assert_eq!(data(&latest_job), data(&queued));
     let (status, denied) = post_as(
         &app,
         scans,
@@ -313,6 +329,7 @@ async fn exercise_contract_http(app: TestApp, with_worker: bool) {
     assert_eq!(status, StatusCode::NOT_FOUND, "{hidden}");
     for uri in [
         preview,
+        latest,
         format!("/api/v1/documents/{document}"),
         jobs,
         format!("/api/v1/processing-jobs/{job}"),

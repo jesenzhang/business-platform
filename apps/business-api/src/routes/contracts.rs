@@ -56,6 +56,10 @@ pub(super) fn router() -> Router<Arc<AppState>> {
             get(preview_document),
         )
         .route(
+            "/api/v1/contracts/{id}/documents/{document_id}/revisions/{revision_id}/latest-run",
+            get(latest_contract_run),
+        )
+        .route(
             "/api/v1/contracts/{id}/candidate-applications",
             post(prepare_apply),
         )
@@ -513,6 +517,29 @@ fn managed_create_error(
         CreateDocumentError::IdempotencyConflict => Error::IdempotencyConflict,
         CreateDocumentError::Unavailable | CreateDocumentError::Failed => Error::Unavailable,
     })
+}
+
+async fn latest_contract_run(
+    ctx: ContractRequest,
+    path: Result<Path<(Uuid, Uuid, Uuid)>, PathRejection>,
+) -> Result<Response, RpcError> {
+    let (id, document_id, revision_id) = route_path(&ctx, path)?;
+    let target = ctx
+        .app()
+        .preview_document(&ctx.identity, id, document_id, revision_id)
+        .await
+        .map_err(|error| ctx.error(error))?;
+    let detail = ctx
+        .services
+        .authority
+        .latest_for_revision(target, document_id, revision_id)
+        .await
+        .map_err(|error| ctx.error(error))?;
+    Ok((
+        [(CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+        ApiResponse::ok(detail.as_ref().map(super::processing::response)),
+    )
+        .into_response())
 }
 
 #[derive(Deserialize)]

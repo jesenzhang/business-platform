@@ -7,7 +7,7 @@ use axum::Json;
 use base64::Engine;
 use chrono::{DateTime, Utc};
 use document::query::DocumentStatusView;
-use document_processing::contract_profile::{ContractMediaType, CONTRACT_FIELDS_V1};
+use document_processing::contract_profile::ContractMediaType;
 use document_processing::ports::{FinalizeReviewCommand, ProcessingJobDetail, ProcessingReadScope};
 use document_processing::{
     ProcessingJob, ProcessingJobStatus, ProcessingRepositoryError, ReviewCandidateCommand,
@@ -118,7 +118,7 @@ fn map_error(error: &ProcessingRepositoryError) -> ApiError {
     }
 }
 
-fn response(detail: &ProcessingJobDetail) -> ProcessingJobResponse {
+pub(super) fn response(detail: &ProcessingJobDetail) -> ProcessingJobResponse {
     ProcessingJobResponse {
         job_id: detail.job.id(),
         document_id: detail.job.document_id(),
@@ -144,25 +144,10 @@ fn response(detail: &ProcessingJobDetail) -> ProcessingJobResponse {
 fn contract_run_response(detail: &ProcessingJobDetail) -> Option<ContractRunResponse> {
     let job = &detail.job;
     let run_no = job.contract_run_no()?;
-    let apply_eligible = job.status() == ProcessingJobStatus::Succeeded
-        && detail
-            .review
-            .as_ref()
-            .zip(detail.candidate.as_ref())
-            .is_some_and(|(review, candidate)| {
-                review.decision == ReviewDecision::Accepted
-                    && review.patch.is_none()
-                    && review.validate(candidate).is_ok()
-                    && candidate.tenant_id() == job.tenant_id()
-                    && candidate.job_id() == job.id()
-                    && candidate.content_revision() == job.document_content_revision()
-                    && candidate.document_revision_id() == job.document_revision_id()
-                    && candidate.prompt_version == CONTRACT_FIELDS_V1
-            });
     Some(ContractRunResponse {
         run_no,
         review_decision: detail.review.as_ref().map(|review| review.decision),
-        apply_eligible,
+        apply_eligible: detail.accepted_contract_candidate().is_some(),
     })
 }
 

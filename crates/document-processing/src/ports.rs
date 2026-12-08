@@ -3,8 +3,8 @@ use chrono::{DateTime, Duration, Utc};
 use uuid::Uuid;
 
 use crate::domain::{
-    CandidateReview, ExtractionCandidate, ProcessingJob, ProcessingStepKind, ProcessingStepStatus,
-    TextCheckpoint,
+    CandidateReview, ExtractionCandidate, ProcessingJob, ProcessingJobStatus, ProcessingStepKind,
+    ProcessingStepStatus, ReviewDecision, TextCheckpoint,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -41,6 +41,27 @@ pub struct ProcessingJobDetail {
 }
 
 impl ProcessingJobDetail {
+    /// Return the successful unpatched contract review for this exact run.
+    /// The caller still verifies latest-run identity, authorization and evidence.
+    #[must_use]
+    pub fn accepted_contract_candidate(&self) -> Option<(&ExtractionCandidate, &CandidateReview)> {
+        let candidate = self.candidate.as_ref()?;
+        let review = self.review.as_ref()?;
+        let job = &self.job;
+        (job.contract_run_no().is_some()
+            && job.status() == ProcessingJobStatus::Succeeded
+            && job.document_revision_id().is_some()
+            && candidate.prompt_version == crate::contract_profile::CONTRACT_FIELDS_V1
+            && candidate.tenant_id() == job.tenant_id()
+            && candidate.job_id() == job.id()
+            && candidate.content_revision() == job.document_content_revision()
+            && candidate.document_revision_id() == job.document_revision_id()
+            && review.decision == ReviewDecision::Accepted
+            && review.patch.is_none()
+            && review.validate(candidate).is_ok())
+        .then_some((candidate, review))
+    }
+
     /// Managed candidates inherit their immutable revision from the job row.
     pub fn bind_contract_candidate_source(mut self) -> Result<Self, ProcessingRepositoryError> {
         if self.job.contract_run_no().is_none() {

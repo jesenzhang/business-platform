@@ -1,6 +1,5 @@
 import { useRef } from 'react'
-import type { Field, Source } from './contract-api'
-import type { ProcessingJob } from './contracts'
+import type { Field } from './contract-api'
 
 export const fieldLabels: Record<Field, string> = {
   title: 'Title',
@@ -27,13 +26,4 @@ export function useCommandKey() {
     previous.current = { input, file, key }
     return key
   }
-}
-
-export function latestManagedRun(jobs: ProcessingJob[] | undefined, source: Source) {
-  let latest: ProcessingJob | undefined
-  for (const job of jobs ?? []) {
-    if (!job.contract_run || job.revision_id !== source.revision_id || job.content_revision !== source.content_revision) continue
-    if (job.contract_run.run_no > (latest?.contract_run?.run_no ?? 0)) latest = job
-  }
-  return latest
 }

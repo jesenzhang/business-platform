@@ -85,6 +85,10 @@ export const linkContractSource = (id: string, source: Source, expected_version:
   jsonWrite<ContractRevision>(`${contract(id)}/document-link`, { ...source, expected_version }, key)
 export const readContractSource = (id: string, source: Source, signal: AbortSignal) =>
   apiText(`${contract(id)}/documents/${encodeURIComponent(source.document_id)}/revisions/${encodeURIComponent(source.revision_id)}/preview`, signal)
+export const getLatestContractRun = (id: string, source: Source, signal: AbortSignal) =>
+  apiFetch<ProcessingJob | null>(`${contract(id)}/documents/${encodeURIComponent(source.document_id)}/revisions/${encodeURIComponent(source.revision_id)}/latest-run`, {
+    cache: 'no-store', signal,
+  })
 export const extractContractFields = (source: Source, key: string) =>
   jsonWrite<ProcessingJob>(`/api/v1/documents/${encodeURIComponent(source.document_id)}/processing-jobs`, {
     content_revision: source.content_revision,

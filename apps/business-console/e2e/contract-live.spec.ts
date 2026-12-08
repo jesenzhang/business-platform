@@ -73,7 +73,15 @@ test('records a signed contract from authorized source evidence through the real
   await post(`/processing-jobs/${firstJob}/review`, {
     decision: 'edited', candidate_version: firstCandidate.version, patch: { title: 'Reviewer edit' },
   })
-  await page.reload()
+  const [latestResponse] = await Promise.all([
+    page.waitForResponse((response) => response.url().endsWith('/latest-run')),
+    page.reload(),
+  ])
+  expect(latestResponse.ok()).toBeTruthy()
+  expect((await latestResponse.json()).data).toMatchObject({
+    job_id: firstJob,
+    contract_run: { run_no: 1, review_decision: 'edited', apply_eligible: false },
+  })
   const rerun = page.getByRole('button', { name: 'Run extraction again' })
   await expect(page.getByText('Candidate edited', { exact: true })).toBeVisible()
   await expect(rerun).toBeVisible()

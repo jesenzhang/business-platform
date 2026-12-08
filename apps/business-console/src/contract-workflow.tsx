@@ -11,14 +11,14 @@ import { Heading } from '@astryxdesign/core/Heading'
 import { HStack } from '@astryxdesign/core/HStack'
 import { Text } from '@astryxdesign/core/Text'
 import { VStack } from '@astryxdesign/core/VStack'
-import { ApiError, getCandidate, listDocumentJobs } from './api'
+import { ApiError, getCandidate } from './api'
 import { ErrorState, Loading, StatusPill } from './components'
 import {
-  confirmAction, extractContractFields, linkContractSource, prepareApply, prepareSign, previewAction,
+  confirmAction, extractContractFields, getLatestContractRun, linkContractSource, prepareApply, prepareSign, previewAction,
   readContractSource, reviewContractCandidate, uploadContractSource,
   type Action, type ActionPreview, type ContractDetail, type Field, type Source,
 } from './contract-api'
-import { fieldLabels, formatField, latestManagedRun, useCommandKey } from './contract-ui'
+import { fieldLabels, formatField, useCommandKey } from './contract-ui'
 import type { Candidate, ProcessingJob, ReviewDecision } from './contracts'
 
 export function SourcePreview({ contractId, source }: { contractId: string; source: Source }) {
@@ -108,10 +108,10 @@ function Extraction({ record, source }: { record: ContractDetail; source: Source
   const jobsKey = ['contract', record.contract_id, 'source-jobs', source.document_id, source.revision_id]
   const jobs = useQuery({
     queryKey: jobsKey,
-    queryFn: () => listDocumentJobs(source.document_id),
+    queryFn: ({ signal }) => getLatestContractRun(record.contract_id, source, signal),
     retry: false,
     refetchInterval: (query) => {
-      const latest = latestManagedRun(query.state.data, source)
+      const latest = query.state.data
       return latest && activeStates.includes(latest.status) ? 1200 : 10000
     },
   })
@@ -122,7 +122,7 @@ function Extraction({ record, source }: { record: ContractDetail; source: Source
       setAttempt((previous) => previous + 1)
     },
   })
-  const latest = jobs.isSuccess ? latestManagedRun(jobs.data, source) : undefined
+  const latest = jobs.isSuccess ? jobs.data : undefined
   const refreshJobs = () => cache.invalidateQueries({ queryKey: jobsKey })
   const canRetry = latest && (['failed', 'rejected', 'cancelled'].includes(latest.status)
     || (latest.status === 'succeeded' && Boolean(latest.contract_run?.review_decision) && !latest.contract_run?.apply_eligible))
