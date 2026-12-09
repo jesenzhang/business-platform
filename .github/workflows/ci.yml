@@ -85,26 +85,11 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       - name: trivy (filesystem vulnerability scan)
-        # Direct pinned release download instead of trivy-action: the
-        # action's installer failed silently (exit 1, no diagnostics) when
-        # the release asset fetch broke, which made the gate undiagnosable.
-        # Maintenance policy: to bump TRIVY_VERSION, recompute the checksum
-        # from the upstream trivy_<version>_checksums.txt release asset,
-        # update TRIVY_SHA256 explicitly, and re-run this job. A checksum
-        # mismatch aborts the step before trivy is ever executed.
-        env:
-          TRIVY_VERSION: 0.74.0
-          TRIVY_SHA256: 2ae6fe3ee734b7fdf11335663e18c75ea12dccc76062f09f164a3b0f8be4371a
         run: |
-          set -euo pipefail
-          curl -fsSL --retry 3 \
-            -o /tmp/trivy.tgz \
-            "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
-          printf '%s  %s\n' "$TRIVY_SHA256" /tmp/trivy.tgz | sha256sum --check - \
-            || { echo "::error::trivy tarball SHA-256 mismatch (expected ${TRIVY_SHA256})"; exit 1; }
-          tar -xzf /tmp/trivy.tgz -C /tmp trivy
-          /tmp/trivy version
-          /tmp/trivy fs --scanners vuln --severity CRITICAL,HIGH \
+          bash scripts/ci-install-trivy.sh "$RUNNER_TEMP/trivy-bin"
+          trivy="$RUNNER_TEMP/trivy-bin/trivy"
+          "$trivy" version
+          "$trivy" fs --scanners vuln --severity CRITICAL,HIGH \
             --ignore-unfixed --exit-code 1 .
 
   frontend:
@@ -186,47 +171,13 @@ jobs:
     name: PostgreSQL + MinIO + E2E contracts
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    services:
-      postgres:
-        image: postgres:16.4
-        env:
-          POSTGRES_USER: postgres
-          POSTGRES_PASSWORD: postgres
-          POSTGRES_DB: business_platform
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U postgres -d business_platform"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 20
-      minio:
-        # Upstream MinIO became source-only in 2025-10 and quay.io/minio/minio
-        # now denies anonymous pulls (token access.actions=[]), which is the
-        # cause of the "unauthorized: access to the requested resource" CI
-        # failure. Use a public, immutable RELEASE-tag mirror of the real
-        # MinIO server binaries; it keeps the upstream entrypoint, env vars,
-        # /minio/health/live, curl and mc. Do not switch to a moving `latest`
-        # tag or to a non-MinIO S3 implementation. Bump policy: verify the
-        # replacement tag is anonymously pullable from the registry before
-        # changing the digest/tag here.
-        image: openebs/minio:RELEASE.2024-12-18T13-15-44Z
-        env:
-          MINIO_ROOT_USER: minioadmin
-          MINIO_ROOT_PASSWORD: minioadmin
-        ports:
-          - 9000:9000
-        options: >-
-          --health-cmd "curl -f http://localhost:9000/minio/health/live"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 20
-        command: server /data
     env:
+      MINIO_IMAGE: cgr.dev/chainguard/minio@sha256:b76ffa2ab2e8ce1e2616995370c6c512c8acca40643f3c4240be6b1a67ae504c
       DATABASE_URL: postgres://postgres:postgres@localhost:5432/business_platform
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           # The final step runs check-architecture.ps1, whose PLAN-0014
           # pinned-baseline gate needs the fixed historical commit in history.
           fetch-depth: 0
@@ -234,13 +185,51 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: rustc --version --verbose
       - run: cargo --version
-      - name: Create private MinIO test bucket
-        # The pinned MinIO service image above also ships the matching
-        # upstream `mc` client at /usr/bin/mc; reuse that fixed tag instead of
-        # the retired quay.io/minio/mc image. `--entrypoint /usr/bin/sh` is
-        # used because the upstream image has no /bin/sh path.
+      - name: Install MinIO client (pinned release, checksum-verified)
+        # dl.min.io/latest is mutable and silently changed the mc CLI surface
+        # once before (removed `mc mb --force`), so the drill client is pinned
+        # to an immutable GitHub release asset. Maintenance policy: to bump
+        # MC_VERSION, recompute the checksum from the upstream
+        # mc.linux-amd64.<version>.sha256sum release asset, update MC_SHA256
+        # explicitly, and re-run this job. A checksum mismatch aborts the step
+        # before mc is ever executed.
+        env:
+          MC_VERSION: RELEASE.2025-08-13T08-35-41Z
+          MC_SHA256: 01f866e9c5f9b87c2b09116fa5d7c06695b106242d829a8bb32990c00312e891
         run: |
-          docker run --network host --rm --entrypoint /usr/bin/sh openebs/minio:RELEASE.2024-12-18T13-15-44Z -c "mc alias set local http://127.0.0.1:9000 minioadmin minioadmin && mc mb --ignore-existing local/contract-test-bucket && mc anonymous set none local/contract-test-bucket"
+          set -euo pipefail
+          curl -fsSL --retry 3 \
+            -o /usr/local/bin/mc \
+            "https://github.com/minio/mc/releases/download/${MC_VERSION}/mc.linux-amd64.${MC_VERSION}"
+          printf '%s  %s\n' "$MC_SHA256" /usr/local/bin/mc | sha256sum --check - \
+            || { echo "::error::mc binary SHA-256 mismatch (expected ${MC_SHA256})"; exit 1; }
+          chmod +x /usr/local/bin/mc
+          mc --version
+      - name: Start PostgreSQL and MinIO fixtures
+        run: |
+          set -euo pipefail
+          docker build --file deploy/ci/Dockerfile.postgres --tag bp-ci-postgres .
+          docker pull "$MINIO_IMAGE"
+          postgres_id="$(docker image inspect --format '{{.Id}}' bp-ci-postgres)"
+          minio_id="$(docker image inspect --format '{{.Id}}' "$MINIO_IMAGE")"
+          echo "CI_POSTGRES_IMAGE_ID=$postgres_id" >> "$GITHUB_ENV"
+          echo "CI_MINIO_IMAGE_ID=$minio_id" >> "$GITHUB_ENV"
+          docker run --detach --name bp-ci-postgres -p 127.0.0.1:5432:5432 \
+            -e POSTGRES_USER=postgres -e POSTGRES_PASSWORD=postgres \
+            -e POSTGRES_DB=business_platform "$postgres_id"
+          docker run --detach --name bp-ci-minio -p 127.0.0.1:9000:9000 \
+            --tmpfs /data:uid=65532,gid=65532,mode=0700 \
+            -e MINIO_ROOT_USER=minioadmin -e MINIO_ROOT_PASSWORD=minioadmin \
+            "$minio_id" server /data
+          timeout 90 bash -c 'until pg_isready -h 127.0.0.1 -U postgres -d business_platform; do sleep 2; done'
+          curl -fsS --retry 20 --retry-delay 2 --retry-all-errors http://127.0.0.1:9000/minio/health/ready
+      - name: Create private MinIO test bucket
+        run: |
+          mc_config="$(mktemp -d)"
+          trap 'rm -rf "$mc_config"' EXIT
+          mc --config-dir "$mc_config" alias set local http://127.0.0.1:9000 minioadmin minioadmin
+          mc --config-dir "$mc_config" mb --ignore-existing local/contract-test-bucket
+          mc --config-dir "$mc_config" anonymous set none local/contract-test-bucket
       - name: Apply migrations
         run: cargo run -p migration -- --backend postgres up
       - name: Recover Contract Outbox through real PostgreSQL and JetStream
@@ -310,26 +299,6 @@ jobs:
           bash scripts/test-postgres-minio-multiprocess.sh
       - name: Backup/restore drill selftest (path guards, cleanup ownership)
         run: DRILL_SELFTEST=1 bash deploy/operations/drill-backup-restore.sh
-      - name: Install MinIO client (pinned release, checksum-verified)
-        # dl.min.io/latest is mutable and silently changed the mc CLI surface
-        # once before (removed `mc mb --force`), so the drill client is pinned
-        # to an immutable GitHub release asset. Maintenance policy: to bump
-        # MC_VERSION, recompute the checksum from the upstream
-        # mc.linux-amd64.<version>.sha256sum release asset, update MC_SHA256
-        # explicitly, and re-run this job. A checksum mismatch aborts the step
-        # before mc is ever executed.
-        env:
-          MC_VERSION: RELEASE.2025-08-13T08-35-41Z
-          MC_SHA256: 01f866e9c5f9b87c2b09116fa5d7c06695b106242d829a8bb32990c00312e891
-        run: |
-          set -euo pipefail
-          curl -fsSL --retry 3 \
-            -o /usr/local/bin/mc \
-            "https://github.com/minio/mc/releases/download/${MC_VERSION}/mc.linux-amd64.${MC_VERSION}"
-          printf '%s  %s\n' "$MC_SHA256" /usr/local/bin/mc | sha256sum --check - \
-            || { echo "::error::mc binary SHA-256 mismatch (expected ${MC_SHA256})"; exit 1; }
-          chmod +x /usr/local/bin/mc
-          mc --version
       - name: Backup/restore drill (PostgreSQL + MinIO, unique drill-owned targets)
         env:
           MC_ALIAS_HOST: http://127.0.0.1:9000
@@ -342,3 +311,86 @@ jobs:
         run: |
           ./scripts/check-architecture.ps1
           git diff --check
+      - name: Scan the actual integration fixtures
+        if: always() && env.CI_POSTGRES_IMAGE_ID != '' && env.CI_MINIO_IMAGE_ID != ''
+        run: |
+          bash scripts/ci-install-trivy.sh "$RUNNER_TEMP/trivy-bin"
+          scan="$RUNNER_TEMP/trivy-bin/trivy"
+          status=0
+          bash scripts/ci-scan-image.sh "$scan" "$CI_POSTGRES_IMAGE_ID" "$RUNNER_TEMP/fixture-scans/postgres" || status=1
+          bash scripts/ci-scan-image.sh "$scan" "$CI_MINIO_IMAGE_ID" "$RUNNER_TEMP/fixture-scans/minio" || status=1
+          exit "$status"
+      - name: Preserve infrastructure image evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: integration-image-scans
+          path: ${{ runner.temp }}/fixture-scans
+      - name: Fixture readiness diagnostics
+        if: failure()
+        run: |
+          docker logs --tail 30 bp-ci-postgres || true
+          docker logs --tail 30 bp-ci-minio || true
+
+  release-images:
+    name: Release image (${{ matrix.image }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: business-api
+            dockerfile: deploy/Dockerfile
+          - image: rust-runtime
+            dockerfile: deploy/Dockerfile.rust-app
+          - image: business-console
+            dockerfile: deploy/Dockerfile.frontend
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Build Linux amd64 from the candidate SHA
+        env:
+          IMAGE: ${{ matrix.image }}
+          DOCKERFILE: ${{ matrix.dockerfile }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/release-scan"
+          args=()
+          if [[ "$IMAGE" == business-console ]]; then args+=(--build-arg VITE_BUSINESS_API_TOKEN=); fi
+          docker buildx build --load --platform linux/amd64 \
+            --metadata-file "$RUNNER_TEMP/release-scan/build.json" \
+            --label "org.opencontainers.image.revision=$(git rev-parse HEAD)" \
+            "${args[@]}" --tag "bp-release:$IMAGE" --file "$DOCKERFILE" .
+          image_id="$(docker image inspect --format '{{.Id}}' "bp-release:$IMAGE")"
+          test "$image_id" = "$(jq -er '."containerimage.config.digest"' "$RUNNER_TEMP/release-scan/build.json")"
+          echo "RELEASE_IMAGE_ID=$image_id" >> "$GITHUB_ENV"
+      - name: Verify non-root Rust runtime and nginx configuration
+        env:
+          IMAGE: ${{ matrix.image }}
+        run: |
+          case "$IMAGE" in
+            business-api|rust-runtime)
+              docker run --rm --entrypoint /bin/sh "$RELEASE_IMAGE_ID" -ec '
+                test "$(id -u)" != 0
+                /lib64/ld-linux-x86-64.so.2 --list /app/business-api
+                for bin in /app/business-worker /app/ai-worker /app/migration /app/agent-adapter; do
+                  if [ -f "$bin" ]; then /lib64/ld-linux-x86-64.so.2 --list "$bin"; fi
+                done
+              '
+              ;;
+            business-console)
+              docker run --rm "$RELEASE_IMAGE_ID" nginx -t
+              ;;
+          esac
+      - name: Scan the built release image
+        if: always() && env.RELEASE_IMAGE_ID != ''
+        run: |
+          bash scripts/ci-install-trivy.sh "$RUNNER_TEMP/trivy-bin"
+          bash scripts/ci-scan-image.sh "$RUNNER_TEMP/trivy-bin/trivy" "$RELEASE_IMAGE_ID" "$RUNNER_TEMP/release-scan"
+      - name: Preserve release image evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-image-${{ matrix.image }}
+          path: ${{ runner.temp }}/release-scan

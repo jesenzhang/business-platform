@@ -1,28 +1,25 @@
 # ============================================
 # Stage 1: Build
 # ============================================
-FROM rust:1.80-slim AS builder
-
-RUN apt-get update && apt-get install -y pkg-config libssl-dev && rm -rf /var/lib/apt/lists/*
+FROM rust:1.94.1-bookworm AS builder
 
 WORKDIR /app
 
-# Copy workspace manifests first for dependency caching
 COPY Cargo.toml Cargo.lock ./
+COPY migrations/ migrations/
+COPY vendor/ vendor/
 COPY crates/ crates/
 COPY apps/ apps/
 
 # Build release binary
-RUN cargo build --release --bin business-api
+RUN cargo build --locked --release --bin business-api
 
 # ============================================
 # Stage 2: Runtime
 # ============================================
-FROM debian:bookworm-slim AS runtime
+FROM cgr.dev/chainguard/wolfi-base@sha256:cc7d4006ee760d035bbfb8475cabbed324d2ee400bfce8972742a318608d31fd AS runtime
 
-RUN apt-get update && apt-get install -y ca-certificates && rm -rf /var/lib/apt/lists/*
-
-RUN useradd --create-home --shell /bin/bash appuser
+RUN adduser -D -s /sbin/nologin appuser
 
 WORKDIR /app
 

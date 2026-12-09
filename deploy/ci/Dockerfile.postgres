@@ -1,0 +1,9 @@
+# Dedicated PostgreSQL fixture for real infrastructure and backup/restore CI.
+FROM postgres:16.16-alpine@sha256:a0aa83bb6b608d6d3471e79745b6be0fd25f09d1ae6a2ad87bb4b0074816ffbf
+
+# The upstream entrypoint calls "gosu postgres ...". Use Alpine's native
+# privilege dropper for that invocation in place of the outdated Go binary.
+RUN apk upgrade --no-cache \
+    && apk add --no-cache su-exec \
+    && test -x /sbin/su-exec \
+    && ln -sf /sbin/su-exec /usr/local/bin/gosu
