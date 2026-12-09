@@ -3,7 +3,7 @@
 > 文档类型：Living Document
 > 最后更新：2026-12-06
 > 当前基线（2026-12-04）：`origin/main` `00c0ab53f2d4439a67bc86d998de5f5541262124`，[主干 CI 47255857911](https://github.com/jesenzhang/business-platform/actions/runs/47255857911) 十项全部通过。[S0 事实基线与分支处置](../reports/2026-12-04-S0-MAINLINE-BASELINE.md)
-> 当前计划：PLAN-0017 Active，Gate-0、Gate-1 与 S2–S5 均 PASS，S6 为 Accepted Candidate，固定候选在 Draft PR #29。PLAN-0014 并行 Active / Review-first，R2 BLOCKED。PLAN-0006 Revision 1 Proposed / BLOCKED。
+> 当前计划：PLAN-0017 Integrated / Archived，PR #29 已合入。PLAN-0014 并行 Active / Review-first，R2 BLOCKED。PLAN-0006 Revision 1 Proposed / BLOCKED。
 > 集成方式：GitHub PR merge
 > Analytics/Visualization：Baseline 已建立，运行时尚未实现
 > SaaS Platform：2026-09-23 经 ADR-0025 Accepted，`SAAS_PLATFORM_ARCHITECTURE.md` 与 `SAAS_MODULE_STANDARD.md` 已晋升 Baseline；复用现有 BusinessModuleManifest/compiler 与 PLAN-0013 IAM，不激活新 runtime
@@ -575,7 +575,7 @@ Integrated / Archived：独立审阅修订（C1 + M1-M5）完成后经 PR #17 �
 
 ### Contract Business Vertical Slice
 
-[PLAN-0017](../plans/current/PLAN-0017-contract-business-vertical-slice.md) 已激活。切片复用已集成的 Identity/Authorization、Document Revision/Evidence、Business Application Contract 和 Business Console。
+[PLAN-0017](../plans/archive/2026/PLAN-0017-contract-business-vertical-slice.md) 已集成并归档。切片复用已集成的 Identity/Authorization、Document Revision/Evidence、Business Application Contract 和 Business Console。
 
 ### 依赖与前端基线
 
@@ -583,7 +583,7 @@ PLAN-0016 已归档，控制台采用 Accepted ADR-0027 的 Astryx。PLAN-0018 �
 
 ### PLAN-0006 Revision 1
 
-仅在 Contract slice Integrated 后激活（PLAN-0013 已 Integrated）。首批 Agent Tool 只读，并且
+Contract slice 与 PLAN-0013 已 Integrated。PLAN-0006 Revision 1 仍保持 Proposed / BLOCKED，等待独立激活评审。首批 Agent Tool 只读，并且
 只能调用已发布的 Application Query；Capability 只能缩小当前用户权限。
 
 ## 9. 下一次更新条件

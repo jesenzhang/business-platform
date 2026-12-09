@@ -4,7 +4,7 @@
 > 状态：Completed / Documentation-only recheck
 > 日期：2026-11-19
 > 对象：[PR #19 `docs: Web Office, frontend candidates, and Contract P0 alignment`](https://github.com/jesenzhang/business-platform/pull/19)，head `698a8d5ae571d8e0801d181d41cbee69f327f2b3`，base `main`，状态 OPEN
-> 关联：[PLAN-0017 合同业务垂直切片](../plans/current/PLAN-0017-contract-business-vertical-slice.md)、[已归档 PLAN-0016（Astryx）](../plans/archive/2026/PLAN-0016-astryx-frontend-design-system-adoption.md)、[ADR-0027](../adr/ADR-0027-astryx-frontend-design-system.md)、[前端设计系统标准](../standards/FRONTEND_DESIGN_SYSTEM_STANDARD.md)、[PR #19 P0 就绪审阅（原 PR 分支）](https://github.com/jesenzhang/business-platform/pull/19)
+> 关联：[PLAN-0017 合同业务垂直切片](../plans/archive/2026/PLAN-0017-contract-business-vertical-slice.md)、[已归档 PLAN-0016（Astryx）](../plans/archive/2026/PLAN-0016-astryx-frontend-design-system-adoption.md)、[ADR-0027](../adr/ADR-0027-astryx-frontend-design-system.md)、[前端设计系统标准](../standards/FRONTEND_DESIGN_SYSTEM_STANDARD.md)、[PR #19 P0 就绪审阅（原 PR 分支）](https://github.com/jesenzhang/business-platform/pull/19)
 
 ## 1. 结论摘要
 
@@ -40,7 +40,7 @@
 
 ## 4. 编号冲突处置建议
 
-1. **首选**：把 PR #19 中仍有价值的两部分——`docs/reference/*` 调研与 `docs/reviews/2026-10-08-contract-frontend-p0-readiness.md` 事实记录——作为 Reference/Review 保留；将前端验证内容改写为 [PLAN-0017](../plans/current/PLAN-0017-contract-business-vertical-slice.md) 的阶段 5「受门禁前端工作包」，删除其 `PLAN-0016` 标识，避免编号复用。
+1. **首选**：把 PR #19 中仍有价值的两部分——`docs/reference/*` 调研与 `docs/reviews/2026-10-08-contract-frontend-p0-readiness.md` 事实记录——作为 Reference/Review 保留；将前端验证内容改写为 [PLAN-0017](../plans/archive/2026/PLAN-0017-contract-business-vertical-slice.md) 的阶段 5「受门禁前端工作包」，删除其 `PLAN-0016` 标识，避免编号复用。
 2. **备选**：若需要独立前端计划，另取未占用编号（当前已确认 0017 被本计划使用，下一个可用编号需在合并前再次核验），状态保持 Proposed / NOT ACTIVE，并在文档中标注与已归档 Astryx PLAN-0016 的关系。
 3. 两种处置都必须在 `docs/plans/README.md` 保留已归档 Astryx PLAN-0016 条目不动；不得静默覆盖历史（DOCUMENT_MANAGEMENT §2.4）。
 

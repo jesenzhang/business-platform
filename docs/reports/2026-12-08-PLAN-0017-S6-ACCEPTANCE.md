@@ -5,7 +5,7 @@
 ## 已关闭阶段
 
 - S0 核对主干、历史 PR 和分支。PLAN-0018 的历史性能及具名覆盖仍待复验，归档保持 **BLOCKED**。 [主干事实基线](2026-12-04-S0-MAINLINE-BASELINE.md)
-- S1 冻结合同字段、状态机、来源、权限、HTTP 和事件。S2–S4 已通过固定提交测试和独立复审。 [计划与阶段记录](../plans/current/PLAN-0017-contract-business-vertical-slice.md)
+- S1 冻结合同字段、状态机、来源、权限、HTTP 和事件。S2–S4 已通过固定提交测试和独立复审。 [计划与阶段记录](../plans/archive/2026/PLAN-0017-contract-business-vertical-slice.md)
 - S5 固定提交 `431ef0ed945c62e98d66d3967eedde7fb4f01a51` 的十项 CI 和两路独立复审均通过。真实 Chromium 执行了合同写入，证据包含 Edited 分支、刷新、Apply、签署、只读状态和窄屏历史。 [S5 审查记录](../reviews/2026-12-07-plan0017-s5-checkpoint-review.md) [CI 和四张截图](https://github.com/jesenzhang/business-platform/actions/runs/47954689055#artifacts)
 - PLAN-0014 独立推进。A1、A2、A4 已逐项吸收，A3 保留固定树与专项证据，R2 继续 **BLOCKED**。 [成果迁移矩阵](2026-12-04-PLAN-0014-MIGRATION-MATRIX.md)
 
@@ -27,7 +27,7 @@
 
 - Release 测试先执行 `cargo build --locked --release -p business-api -p business-worker`。为测试提供专用 `CONTRACT_PERF_DATABASE_URL`，设置 `CONTRACT_PERF_SHA` 和 PostgreSQL 版本，再执行 `node scripts/test-contract-performance.mjs`。报告保存原始计时、失败、工作负载、运行配置和二进制 SHA-256。
 - 授权真实 Provider 通过 `cargo test --locked -p ai-worker real_provider_smoke_extracts_verified_contract -- --ignored` 执行，地址、模型和凭据由进程环境传入。日志只记录样本媒体类型和校验结果。
-- 计划保持 Active，已验收代码候选和测试证据随 Draft PR #29 保存。
+- 已验收代码候选和测试证据随 PR #29 保存。
 
 镜像扫描绑定 `postgres@sha256:e62fbf9d3e2b49816a32c400ed2dba83e3b361e6833e624024309c35d334b412` 与 `openebs/minio@sha256:bb04e41fc1b876c5f752ea3c5957a73db73a1fb7df49ce6bb95f722f0abfb1ba`。门禁关闭需要确定替代镜像及升级范围，重跑基础设施兼容、备份恢复和镜像扫描，并记录余项处置。
 
@@ -49,4 +49,4 @@ Rust 锁定元数据 460 个外部包与前端 npm 锁定的 479 个包均有许
 
 独立 S6 规格和运行证据复审 **PASS**，镜像规范与产物独立复审 **PASS**。审查绑定候选 SHA、真实 PostgreSQL/MinIO/JetStream、Chromium 与五份镜像扫描产物。性能、API 崩溃恢复和真实 Provider 指标仍归属于原测量提交。ADR-0031 的本切片范围已独立验收。
 
-主干 Gate-0 锁文件修复经授权由 PR #30 独立合入。`87a65ae219eca91c53538bfdb7ecdbec10f68a70` 的严格审计及十项主干 CI 通过。将该主干与固定候选做三方合并，结果树 `b5c17a7086eff7e90d5c20812e0fb415ed08ea` 与候选树相同。合同交付保留 Draft PR #29。 [锁文件 PR](https://github.com/jesenzhang/business-platform/pull/30) [合入后主干 CI](https://github.com/jesenzhang/business-platform/actions/runs/48254195599)
+主干 Gate-0 锁文件修复经授权由 PR #30 独立合入。`87a65ae219eca91c53538bfdb7ecdbec10f68a70` 的严格审计及十项主干 CI 通过。将该主干与固定候选做三方合并，结果树 `b5c17a7086eff7e90d5c20812e0fb415ed08ea` 与候选树相同。合同交付经授权从 PR #29 合入 `e9b85de0534baf1052c809fcc33f249dcb9ab7de`。合入树与通过十三项 CI 的 PR 最终提交 `555073b33307a366c484e32a30249590c95eb04e` 相同。 [合同合入后主干 CI](https://github.com/jesenzhang/business-platform/actions/runs/48257746730) [锁文件 PR](https://github.com/jesenzhang/business-platform/pull/30) [合入后主干 CI](https://github.com/jesenzhang/business-platform/actions/runs/48254195599)

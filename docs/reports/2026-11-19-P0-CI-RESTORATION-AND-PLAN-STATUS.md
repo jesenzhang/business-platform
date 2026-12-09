@@ -35,7 +35,7 @@
 
 ## 2. P1 — 合同业务垂直切片计划：已编制、已独立评审、已合并（仍 NOT ACTIVE）
 
-- [PLAN-0017](../plans/current/PLAN-0017-contract-business-vertical-slice.md)：Proposed / NOT ACTIVE，首个闭环固定为合同列表与详情 → 文档修订 → 抽取与证据 → 人工审阅 → 应用候选 → 生成合同新版本；Contract Management 拥有正式字段与版本；五项硬验收为租户隔离、幂等、版本冲突、已签版本保护、审计追溯；首轮仅脱敏纯文本/Markdown/JSON。
+- [PLAN-0017](../plans/archive/2026/PLAN-0017-contract-business-vertical-slice.md)：Proposed / NOT ACTIVE，首个闭环固定为合同列表与详情 → 文档修订 → 抽取与证据 → 人工审阅 → 应用候选 → 生成合同新版本；Contract Management 拥有正式字段与版本；五项硬验收为租户隔离、幂等、版本冲突、已签版本保护、审计追溯；首轮仅脱敏纯文本/Markdown/JSON。
 - [独立评审](../reviews/2026-11-19-plan0017-independent-review.md)：**PASS WITH COMMENTS**，7 条发现（1×C2、6×C3）已全部吸收到计划正文；评审确认边界、所有权、Candidate/Job Completed 隔离、Astryx 约束、AGENTS.md §13 必备要素均通过。Gate-0（本文 §1）已满足，Gate-1 仍待 Owner 冻结字段集、签署规则、权限键与 SLO。
 - [PR #19 重评估](../reviews/2026-11-19-pr19-contract-frontend-recheck.md)：PR #19 为文档提案，其 `PLAN-0016` 子计划编号与已归档 Astryx PLAN-0016 冲突；建议并入 PLAN-0017 受门禁前端工作包或另取编号，不得原样以 PLAN-0016 合并。Contract Apply 与文档内容预览 API 未落地，相关 UI 保持 BLOCKED。
 - 计划索引已更新；PLAN-0014 仍 Active、PLAN-0006 仍 BLOCKED、PLAN-0015 仍 Proposed。
