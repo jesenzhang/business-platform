@@ -243,13 +243,70 @@ jobs:
           tar -xzf "$work/$archive" -C "$work"
           "$work/nats-server-v2.14.10-linux-amd64/nats-server" -js -a 127.0.0.1 -p 4229 -sd "$work/jetstream" >"$work/nats.log" 2>&1 &
           broker=$!
-          trap 'kill "$broker" 2>/dev/null || true; wait "$broker" 2>/dev/null || true' EXIT
+          tls_broker=
+          cleanup_brokers() {
+            if [[ "$?" -ne 0 ]]; then tail -n 50 "$work/nats.log" "$work/tls/nats.log" 2>/dev/null || true; fi
+            kill "$broker" ${tls_broker:+"$tls_broker"} 2>/dev/null || true
+            wait "$broker" ${tls_broker:+"$tls_broker"} 2>/dev/null || true
+          }
+          trap cleanup_brokers EXIT
           timeout 15 bash -c 'until (echo > /dev/tcp/127.0.0.1/4229) 2>/dev/null; do sleep 0.25; done'
           PGPASSWORD=postgres createdb -h localhost -U postgres bp_contract_outbox
           CONTRACT_OUTBOX_TEST_DATABASE_URL=postgres://postgres:postgres@localhost:5432/bp_contract_outbox \
           CONTRACT_OUTBOX_TEST_NATS_URL=nats://127.0.0.1:4229 \
           CONTRACT_OUTBOX_TEST_STORAGE="$work/objects" \
-            cargo test --locked -p business-worker --test contract_outbox -- --include-ignored --nocapture
+            cargo test --locked -p business-worker --test contract_outbox contract_events_recover_with_broker_ack_and_idempotent_consumer -- --include-ignored --nocapture
+          mkdir -p "$work/tls"
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
+            -subj /CN=contract-outbox-ci-ca -addext 'basicConstraints=critical,CA:TRUE' \
+            -keyout "$work/tls/ca.key" -out "$work/tls/ca.crt" 2>"$work/tls/openssl.log"
+          openssl req -new -newkey rsa:2048 -nodes -subj /CN=contract-outbox-ci \
+            -keyout "$work/tls/server.key" -out "$work/tls/server.csr" 2>>"$work/tls/openssl.log"
+          printf 'subjectAltName=IP:127.0.0.1\nextendedKeyUsage=serverAuth\n' > "$work/tls/server.ext"
+          openssl x509 -req -days 1 -CA "$work/tls/ca.crt" -CAkey "$work/tls/ca.key" \
+            -CAcreateserial -in "$work/tls/server.csr" -extfile "$work/tls/server.ext" \
+            -out "$work/tls/server.crt" 2>>"$work/tls/openssl.log"
+
+          export CONTRACT_OUTBOX_TEST_NATS_ADMIN_PASSWORD="ci-$(openssl rand -hex 24)"
+          export CONTRACT_OUTBOX_TEST_NATS_PUBLISHER_PASSWORD="ci-$(openssl rand -hex 24)"
+          export CONTRACT_OUTBOX_TEST_NATS_DENIED_PASSWORD="ci-$(openssl rand -hex 24)"
+          cat > "$work/tls/nats.conf" <<EOF
+          host: 127.0.0.1
+          port: 4230
+          jetstream { store_dir: "$work/tls/jetstream" }
+          tls {
+            cert_file: "$work/tls/server.crt"
+            key_file: "$work/tls/server.key"
+          }
+          authorization {
+            users: [
+              { user: "fixture-admin", password: "$CONTRACT_OUTBOX_TEST_NATS_ADMIN_PASSWORD" },
+              {
+                user: "contract-publisher", password: "$CONTRACT_OUTBOX_TEST_NATS_PUBLISHER_PASSWORD"
+                permissions {
+                  publish: { allow: ["business.contract.events.v1", "\$JS.API.STREAM.INFO.BUSINESS_CONTRACT_V1"] }
+                  subscribe: { allow: ["_INBOX.BP_CONTRACT_PUBLISHER.>"] }
+                }
+              },
+              {
+                user: "contract-denied", password: "$CONTRACT_OUTBOX_TEST_NATS_DENIED_PASSWORD"
+                permissions {
+                  publish: { deny: [">"] }
+                  subscribe: { allow: ["_INBOX.BP_CONTRACT_PUBLISHER.>"] }
+                }
+              }
+            ]
+          }
+          EOF
+          "$work/nats-server-v2.14.10-linux-amd64/nats-server" -c "$work/tls/nats.conf" >"$work/tls/nats.log" 2>&1 &
+          tls_broker=$!
+          timeout 15 bash -c 'until (echo > /dev/tcp/127.0.0.1/4230) 2>/dev/null; do sleep 0.25; done'
+          PGPASSWORD=postgres createdb -h localhost -U postgres bp_contract_outbox_tls
+          CONTRACT_OUTBOX_TEST_TLS_DATABASE_URL=postgres://postgres:postgres@localhost:5432/bp_contract_outbox_tls \
+          CONTRACT_OUTBOX_TEST_TLS_NATS_URL=tls://127.0.0.1:4230 \
+          CONTRACT_OUTBOX_TEST_TLS_CA="$work/tls/ca.crt" \
+          CONTRACT_OUTBOX_TEST_STORAGE="$work/objects" \
+            cargo test --locked -p business-worker --test contract_outbox real_contract_outbox_production_tls_requires_scoped_jetstream_permissions -- --include-ignored --nocapture
       - name: Run real infrastructure and E2E tests
         run: |
           cargo test -p document-sqlite --all-features

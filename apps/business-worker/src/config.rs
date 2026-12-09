@@ -99,9 +99,11 @@ pub struct BusinessWorkerConfig {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ContractOutboxConfig {
     pub url: SecretUrl,
-    pub token: Option<Secret<String>>,
+    pub username: Option<String>,
+    pub password: Option<Secret<String>>,
     pub test_pause: Option<ContractOutboxTestPause>,
 }
 
@@ -113,7 +115,7 @@ pub enum ContractOutboxTestPause {
 }
 
 impl ContractOutboxConfig {
-    fn validate(&self, is_production: bool) -> Result<(), String> {
+    fn validate(&self, environment: RuntimeEnvironment) -> Result<(), String> {
         let url = url::Url::parse(self.url.expose()).map_err(|_| "invalid contract Outbox URL")?;
         let local = matches!(url.host_str(), Some("127.0.0.1" | "[::1]"));
         if !matches!(url.scheme(), "nats" | "tls")
@@ -126,16 +128,22 @@ impl ContractOutboxConfig {
         {
             return Err("invalid contract Outbox URL".to_owned());
         }
-        if (is_production || !local)
-            && (url.scheme() != "tls"
-                || self
-                    .token
-                    .as_ref()
-                    .is_none_or(|token| token.expose().trim().is_empty()))
-        {
-            return Err("contract Outbox requires TLS and broker authentication".to_owned());
+        match (&self.username, &self.password) {
+            (None, None) if environment == RuntimeEnvironment::Development && local => Ok(()),
+            (None, None) => {
+                Err("contract Outbox requires TLS and broker authentication".to_owned())
+            }
+            (Some(user), Some(password))
+                if !user.trim().is_empty() && !password.expose().trim().is_empty() =>
+            {
+                if url.scheme() == "tls" {
+                    Ok(())
+                } else {
+                    Err("contract Outbox credentials require TLS".to_owned())
+                }
+            }
+            _ => Err("contract Outbox username and password must both be nonempty".to_owned()),
         }
-        Ok(())
     }
 }
 
@@ -202,7 +210,7 @@ impl BusinessWorkerConfig {
             if sqlite {
                 return Err("contract Outbox relay requires PostgreSQL".to_owned());
             }
-            outbox.validate(self.env == RuntimeEnvironment::Production)?;
+            outbox.validate(self.env)?;
             if self.env != RuntimeEnvironment::Development && outbox.test_pause.is_some() {
                 return Err("contract Outbox fault injection requires development".to_owned());
             }
@@ -330,20 +338,13 @@ mod tests {
 
     #[test]
     #[allow(clippy::expect_used)]
-    fn contract_outbox_requires_postgres_and_protects_remote_broker_credentials() {
+    fn contract_outbox_requires_postgres() {
         let local = ContractOutboxConfig {
             url: SecretUrl::parse("nats://127.0.0.1:4222").expect("loopback fixture"),
-            token: None,
+            username: None,
+            password: None,
             test_pause: None,
         };
-        assert!(local.validate(false).is_ok());
-        assert!(local.validate(true).is_err());
-        let remote = ContractOutboxConfig {
-            url: SecretUrl::parse("nats://broker.example.test:4222").expect("remote fixture"),
-            token: Some(Secret::new("fixture-token".to_owned())),
-            test_pause: None,
-        };
-        assert!(remote.validate(false).is_err());
         let sqlite = BusinessWorkerConfig {
             database: WorkerDatabaseConfig {
                 backend: WorkerDatabaseBackend::Sqlite,
@@ -356,6 +357,66 @@ mod tests {
             sqlite.validate().err().as_deref(),
             Some("contract Outbox relay requires PostgreSQL")
         );
+    }
+
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn contract_outbox_validates_credential_pair_and_tls() {
+        use RuntimeEnvironment::{Development, Production};
+        const LOOPBACK: &str = "nats://127.0.0.1:4222";
+        const TLS_LOOPBACK: &str = "tls://127.0.0.1:4222";
+        const REMOTE: &str = "nats://broker.example.test:4222";
+        const TLS_REMOTE: &str = "tls://broker.example.test:4222";
+        const USER: Option<&str> = Some("publisher");
+        const PASSWORD: Option<&str> = Some("fixture-publisher-password");
+        for (env, endpoint, username, password, accepted) in [
+            (Development, LOOPBACK, None, None, true),
+            (Development, "nats://[::1]:4222", None, None, true),
+            (Development, "nats://localhost:4222", None, None, false),
+            (Production, LOOPBACK, None, None, false),
+            (Production, TLS_LOOPBACK, None, None, false),
+            (Development, TLS_REMOTE, None, None, false),
+            (Development, LOOPBACK, USER, PASSWORD, false),
+            (Development, REMOTE, USER, PASSWORD, false),
+            (Development, TLS_LOOPBACK, USER, PASSWORD, true),
+            (Production, TLS_REMOTE, USER, PASSWORD, true),
+            (Production, REMOTE, USER, PASSWORD, false),
+            (Development, LOOPBACK, USER, None, false),
+            (Development, LOOPBACK, None, PASSWORD, false),
+            (Production, TLS_REMOTE, Some("  "), PASSWORD, false),
+            (Production, TLS_REMOTE, USER, Some("  "), false),
+        ] {
+            let config = ContractOutboxConfig {
+                url: SecretUrl::parse(endpoint).expect("URL fixture"),
+                username: username.map(str::to_owned),
+                password: password.map(|value| Secret::new(value.to_owned())),
+                test_pause: None,
+            };
+            let result = config.validate(env);
+            assert_eq!(result.is_ok(), accepted, "{env:?} {endpoint}: {result:?}");
+            assert!(!format!("{config:?} {result:?}").contains("fixture-publisher-password"));
+        }
+    }
+
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn contract_outbox_rejects_legacy_token_and_embedded_credentials() {
+        let legacy_token = serde_json::from_value::<ContractOutboxConfig>(serde_json::json!({
+            "url": "nats://127.0.0.1:4222",
+            "token": "fixture-retired-token",
+        }))
+        .expect_err("legacy token must be rejected");
+        assert!(!legacy_token.to_string().contains("fixture-retired-token"));
+
+        let config: ContractOutboxConfig = serde_json::from_value(serde_json::json!({
+            "url": "tls://publisher:fixture-embedded-password@broker.example.test:4222",
+        }))
+        .expect("parse URL fixture");
+        let error = config
+            .validate(RuntimeEnvironment::Development)
+            .expect_err("embedded credentials must be rejected");
+        assert_eq!(error, "invalid contract Outbox URL");
+        assert!(!format!("{config:?} {error}").contains("fixture-embedded-password"));
     }
 
     impl BusinessWorkerConfig {

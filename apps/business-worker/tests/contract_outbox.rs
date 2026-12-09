@@ -333,3 +333,195 @@ async fn contract_events_recover_with_broker_ack_and_idempotent_consumer() -> Te
     );
     Ok(())
 }
+
+fn start_production_worker(
+    workers: &Workers,
+    ca: &Path,
+    username: &str,
+    password: &str,
+) -> TestResult<Worker> {
+    let log = workers.storage.join(format!("{username}.log"));
+    let output = File::create(&log)?;
+    let child = Command::new(env!("CARGO_BIN_EXE_business-worker"))
+        .env("BUSINESS_WORKER__ENV", "production")
+        .env("BUSINESS_WORKER__DATABASE__BACKEND", "postgres")
+        .env("BUSINESS_WORKER__DATABASE__URL", &workers.database_url)
+        .env("BUSINESS_WORKER__WORKER_ID", username)
+        .env("BUSINESS_WORKER__AI_MODE", "separate")
+        .env("BUSINESS_WORKER__STORAGE__BACKEND", "s3")
+        .env(
+            "BUSINESS_WORKER__STORAGE__ENDPOINT",
+            std::env::var("MINIO_ENDPOINT").unwrap_or_else(|_| "http://127.0.0.1:9000".to_owned()),
+        )
+        .env(
+            "BUSINESS_WORKER__STORAGE__BUCKET",
+            std::env::var("MINIO_BUCKET").unwrap_or_else(|_| "contract-test-bucket".to_owned()),
+        )
+        .env(
+            "BUSINESS_WORKER__STORAGE__ACCESS_KEY",
+            std::env::var("MINIO_ACCESS_KEY").unwrap_or_else(|_| "minioadmin".to_owned()),
+        )
+        .env(
+            "BUSINESS_WORKER__STORAGE__SECRET_KEY",
+            std::env::var("MINIO_SECRET_KEY").unwrap_or_else(|_| "minioadmin".to_owned()),
+        )
+        .env("BUSINESS_WORKER__OBSERVABILITY__LOG_FORMAT", "json")
+        .env(
+            "BUSINESS_WORKER__OBSERVABILITY__METRICS_ADDR",
+            "127.0.0.1:0",
+        )
+        .env("BUSINESS_WORKER__CONTRACT_OUTBOX__URL", &workers.broker_url)
+        .env("BUSINESS_WORKER__CONTRACT_OUTBOX__USERNAME", username)
+        .env("BUSINESS_WORKER__CONTRACT_OUTBOX__PASSWORD", password)
+        .env("SSL_CERT_FILE", ca)
+        .env_remove("BUSINESS_WORKER__CONTRACT_OUTBOX__TOKEN")
+        .env_remove("BUSINESS_WORKER__CONTRACT_OUTBOX__TEST_PAUSE")
+        .env_remove("BUSINESS_WORKER__TEST_STEP_DELAY_MILLIS")
+        .stdout(Stdio::from(output.try_clone()?))
+        .stderr(Stdio::from(output))
+        .spawn()?;
+    Ok(Worker { child, log })
+}
+
+fn tls_connection(ca: &Path, username: &str, password: &str) -> async_nats::ConnectOptions {
+    async_nats::ConnectOptions::new()
+        .require_tls(true)
+        .add_root_certificates(ca.to_path_buf())
+        .user_and_password(username.to_owned(), password.to_owned())
+}
+
+async fn acl_probe(
+    broker: &str,
+    ca: &Path,
+    username: &str,
+    password: &str,
+) -> TestResult<(
+    async_nats::Client,
+    tokio::sync::mpsc::UnboundedReceiver<async_nats::ServerError>,
+)> {
+    let (send, receive) = tokio::sync::mpsc::unbounded_channel();
+    let client = tls_connection(ca, username, password)
+        .event_callback(move |event| {
+            let send = send.clone();
+            async move {
+                if let async_nats::Event::ServerError(error) = event {
+                    let _ = send.send(error);
+                }
+            }
+        })
+        .connect(broker)
+        .await?;
+    Ok((client, receive))
+}
+
+async fn assert_publish_denied(
+    client: &async_nats::Client,
+    errors: &mut tokio::sync::mpsc::UnboundedReceiver<async_nats::ServerError>,
+    subject: &'static str,
+) -> TestResult {
+    client.publish(subject, bytes::Bytes::new()).await?;
+    client.flush().await?;
+    let error = tokio::time::timeout(Duration::from_secs(5), errors.recv())
+        .await?
+        .expect("expected JetStream server permission error");
+    assert!(
+        matches!(
+            error,
+            async_nats::ServerError::Other(ref message)
+                if message.to_ascii_lowercase().contains("permissions violation for publish")
+                    && message.contains(subject)
+        ),
+        "server must deny publishing to the exact fixture subject {subject}: {error}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated PostgreSQL, MinIO and authenticated TLS JetStream fixtures; infrastructure gate"]
+async fn real_contract_outbox_production_tls_requires_scoped_jetstream_permissions() -> TestResult {
+    let storage =
+        PathBuf::from(std::env::var("CONTRACT_OUTBOX_TEST_STORAGE")?).join("production-tls");
+    fs::create_dir_all(&storage)?;
+    let workers = Workers {
+        database_url: std::env::var("CONTRACT_OUTBOX_TEST_TLS_DATABASE_URL")?,
+        broker_url: std::env::var("CONTRACT_OUTBOX_TEST_TLS_NATS_URL")?,
+        storage,
+    };
+    let ca = PathBuf::from(std::env::var("CONTRACT_OUTBOX_TEST_TLS_CA")?);
+    let admin_password = std::env::var("CONTRACT_OUTBOX_TEST_NATS_ADMIN_PASSWORD")?;
+    let denied_password = std::env::var("CONTRACT_OUTBOX_TEST_NATS_DENIED_PASSWORD")?;
+    let publisher_password = std::env::var("CONTRACT_OUTBOX_TEST_NATS_PUBLISHER_PASSWORD")?;
+    let pool = PgPool::connect(&workers.database_url).await?;
+    runtime_migration::MIGRATOR.run(&pool).await?;
+
+    let admin = tls_connection(&ca, "fixture-admin", &admin_password)
+        .connect(&workers.broker_url)
+        .await?;
+    let context = jetstream::new(admin);
+    let mut stream = context.create_stream(stream_config(600)).await?;
+    assert_eq!(stream.info().await?.state.messages, 0);
+    let consumer = stream
+        .create_consumer(pull::Config {
+            durable_name: Some(CONSUMER.to_owned()),
+            ..Default::default()
+        })
+        .await?;
+    let (event_id, payload) = commit_contract(&pool, "contract-production-acl").await?;
+
+    let (denied_probe, mut denied_errors) = acl_probe(
+        &workers.broker_url,
+        &ca,
+        "contract-denied",
+        &denied_password,
+    )
+    .await?;
+    assert_publish_denied(
+        &denied_probe,
+        &mut denied_errors,
+        "$JS.API.STREAM.INFO.BUSINESS_CONTRACT_V1",
+    )
+    .await?;
+    let mut denied_worker =
+        start_production_worker(&workers, &ca, "contract-denied", &denied_password)?;
+    denied_worker
+        .wait_for_log("contract Outbox stream configuration unavailable or incompatible")
+        .await?;
+    denied_worker.kill()?;
+    assert_eq!(
+        outbox_state(&pool, event_id).await?,
+        ("pending".to_owned(), 0)
+    );
+    assert_eq!(stream.info().await?.state.messages, 0);
+    println!("Production TLS deny: contract event remains pending with no claim");
+
+    let (publisher_probe, mut publisher_errors) = acl_probe(
+        &workers.broker_url,
+        &ca,
+        "contract-publisher",
+        &publisher_password,
+    )
+    .await?;
+    for subject in ["business.fixture.unrelated.v1", "$JS.API.STREAM.NAMES"] {
+        assert_publish_denied(&publisher_probe, &mut publisher_errors, subject).await?;
+    }
+    println!("Scoped broker ACL rejected unrelated business and JetStream control-plane subjects");
+
+    let mut publisher =
+        start_production_worker(&workers, &ca, "contract-publisher", &publisher_password)?;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            publisher.ensure_running()?;
+            if outbox_state(&pool, event_id).await? == ("published".to_owned(), 1) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        consume_once(&consumer, &pool, event_id, &payload).await
+    })
+    .await??;
+    assert_eq!(stream.info().await?.state.messages, 1);
+    println!(
+        "Production TLS publisher delivered one matching copy of the original committed event"
+    );
+    Ok(())
+}

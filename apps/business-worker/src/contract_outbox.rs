@@ -13,6 +13,7 @@ pub(crate) const LEASE: Duration = Duration::from_secs(15);
 const ACK_TIMEOUT: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(500);
 const DEDUP_WINDOW: Duration = Duration::from_secs(600);
+const PUBLISHER_INBOX_PREFIX: &str = "_INBOX.BP_CONTRACT_PUBLISHER";
 
 pub(crate) async fn run(
     store: ReliableOutbox,
@@ -41,19 +42,15 @@ async fn tick(
     client: &mut Option<Client>,
 ) -> bool {
     if client.is_none() {
-        let mut options = ConnectOptions::new().ignore_discovered_servers();
-        if let Some(token) = &config.token {
-            options = options.token(token.expose().clone());
+        let mut options = ConnectOptions::new()
+            .ignore_discovered_servers()
+            .custom_inbox_prefix(PUBLISHER_INBOX_PREFIX);
+        if let Some((username, password)) = config.username.as_ref().zip(config.password.as_ref()) {
+            options = options
+                .user_and_password(username.clone(), password.expose().clone())
+                .require_tls(true);
         }
-        let endpoint = config.url.expose();
-        let tls_required = endpoint
-            .split_once(':')
-            .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("tls"));
-        let connected = timeout(
-            ACK_TIMEOUT,
-            options.require_tls(tls_required).connect(endpoint),
-        )
-        .await;
+        let connected = timeout(ACK_TIMEOUT, options.connect(config.url.expose())).await;
         let Ok(Ok(connected)) = connected else {
             tracing::warn!("contract Outbox broker unavailable");
             return false;

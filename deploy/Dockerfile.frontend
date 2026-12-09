@@ -10,7 +10,7 @@ ENV VITE_BUSINESS_API_BASE_URL=$VITE_BUSINESS_API_BASE_URL
 ENV VITE_BUSINESS_API_TOKEN=$VITE_BUSINESS_API_TOKEN
 RUN npm run build
 
-FROM nginxinc/nginx-unprivileged:stable-alpine@sha256:f5116ed4606f3eb015dd4a8e28cb9b351476dc0ad4bc6e9f93b19cec130cdf03
+FROM nginx/nginx-unprivileged:1.30.8-alpine3.24-slim@sha256:b0e2380aaf8e6e64528e8e3bd2ca580c358b510388395d65aead739a0eb56b7b
 USER 0
 RUN apk upgrade --no-cache
 USER 101
