@@ -29,7 +29,7 @@
 - 授权真实 Provider 通过 `cargo test --locked -p ai-worker real_provider_smoke_extracts_verified_contract -- --ignored` 执行，地址、模型和凭据由进程环境传入。日志只记录样本媒体类型和校验结果。
 - 已验收代码候选和测试证据随 PR #29 保存。
 
-镜像扫描绑定 `postgres@sha256:e62fbf9d3e2b49816a32c400ed2dba83e3b361e6833e624024309c35d334b412` 与 `openebs/minio@sha256:bb04e41fc1b876c5f752ea3c5957a73db73a1fb7df49ce6bb95f722f0abfb1ba`。门禁关闭需要确定替代镜像及升级范围，重跑基础设施兼容、备份恢复和镜像扫描，并记录余项处置。
+早期失败的镜像扫描绑定 `postgres@sha256:e62fbf9d3e2b49816a32c400ed2dba83e3b361e6833e624024309c35d334b412` 与 `openebs/minio@sha256:bb04e41fc1b876c5f752ea3c5957a73db73a1fb7df49ce6bb95f722f0abfb1ba`。后续替换镜像及门禁通过证据见下节。
 
 ## 2026-12-09 固定候选复验
 
