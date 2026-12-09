@@ -153,6 +153,7 @@ pub fn validate(metadata: &Metadata) -> Result<(), Vec<String>> {
         ) {
             for dependency in [
                 "contract",
+                "contract-persistence",
                 "customer",
                 "finance",
                 "project",

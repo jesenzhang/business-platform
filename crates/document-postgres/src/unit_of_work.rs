@@ -9,9 +9,10 @@ use document::domain::{
 };
 use document::domain::{DocumentRepository, RepositoryError};
 use document::ports::{
-    ApplicationPortError, CreateDocumentResult, CreateDocumentUnitOfWork, PersistNewDocument,
+    ApplicationPortError, CreateDocumentResult, CreateDocumentUnitOfWork, ExpiredManagedUpload,
+    ManagedUploadCleanupPort, PersistNewDocument,
 };
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 pub struct PostgresCreateDocumentUnitOfWork {
@@ -32,49 +33,11 @@ impl CreateDocumentUnitOfWork for PostgresCreateDocumentUnitOfWork {
         command: PersistNewDocument,
     ) -> Result<CreateDocumentResult, ApplicationPortError> {
         let mut transaction = self.pool.begin().await.map_err(map_sqlx_error)?;
-        let lock_key = format!(
-            "{}:{}",
-            command.document.tenant_id(),
-            command.idempotency_key
-        );
-
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-            .bind(lock_key)
-            .execute(&mut *transaction)
-            .await
-            .map_err(map_sqlx_error)?;
-
-        let existing = sqlx::query_as::<_, ExistingCreateRow>(
-            r"
-            SELECT i.request_fingerprint, i.fingerprint_version,
-                   d.id, d.tenant_id, d.original_filename, d.content_type,
-                   d.object_key, d.status, d.version, d.content_revision,
-                   d.current_revision_id, d.deletion_state, d.pre_trash_lifecycle,
-                   d.size_bytes, d.created_by, d.created_at, d.updated_at
-            FROM document_idempotency i
-            JOIN documents d ON d.id = i.document_id
-            WHERE i.tenant_id = $1 AND i.idempotency_key = $2
-            ",
-        )
-        .bind(command.document.tenant_id())
-        .bind(&command.idempotency_key)
-        .fetch_optional(&mut *transaction)
-        .await
-        .map_err(map_sqlx_error)?;
-
-        if let Some(existing) = existing {
-            if existing.request_fingerprint != command.request_fingerprint
-                || existing.fingerprint_version != command.fingerprint_version
-            {
-                return Err(ApplicationPortError::IdempotencyConflict);
-            }
-            let document = existing.into_document()?;
+        if let Some(existing) = read_receipt(&mut transaction, &command, true).await? {
             transaction.commit().await.map_err(map_sqlx_error)?;
-            return Ok(CreateDocumentResult {
-                document,
-                replayed: true,
-            });
+            return Ok(existing);
         }
+        consume_upload_reservation(&mut transaction, &command).await?;
 
         insert_document(&mut transaction, &command.document).await?;
         let initial_revision = command
@@ -93,6 +56,192 @@ impl CreateDocumentUnitOfWork for PostgresCreateDocumentUnitOfWork {
             replayed: false,
         })
     }
+
+    async fn reserve_managed(
+        &self,
+        command: PersistNewDocument,
+    ) -> Result<(), ApplicationPortError> {
+        let document = &command.document;
+        let contract_id = document
+            .managed_contract_id()
+            .ok_or(ApplicationPortError::Failed)?;
+        let written = sqlx::query(
+            "INSERT INTO document_managed_upload_reservations
+                (tenant_id, document_id, revision_id, contract_id, request_fingerprint, expires_at, cleanup_after)
+             SELECT $1, $2, $3, $4, $5, deadline, deadline
+             FROM (SELECT statement_timestamp() + interval '15 minutes' AS deadline) AS expiry
+             WHERE NOT EXISTS (SELECT 1 FROM documents WHERE id = $2)
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(document.tenant_id())
+        .bind(document.id())
+        .bind(document.current_revision_id())
+        .bind(contract_id)
+        .bind(command.request_fingerprint)
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_error)?;
+        if written.rows_affected() != 1 {
+            return Err(ApplicationPortError::Failed);
+        }
+        Ok(())
+    }
+
+    async fn replay_managed(
+        &self,
+        command: PersistNewDocument,
+    ) -> Result<Option<CreateDocumentResult>, ApplicationPortError> {
+        if command.document.managed_contract_id().is_none() {
+            return Err(ApplicationPortError::Failed);
+        }
+        let mut transaction = self.pool.begin().await.map_err(map_sqlx_error)?;
+        let outcome = read_receipt(&mut transaction, &command, false).await?;
+        transaction.commit().await.map_err(map_sqlx_error)?;
+        Ok(outcome)
+    }
+}
+
+#[async_trait]
+impl ManagedUploadCleanupPort for PostgresCreateDocumentUnitOfWork {
+    async fn claim_expired_upload(
+        &self,
+    ) -> Result<Option<ExpiredManagedUpload>, ApplicationPortError> {
+        let row = sqlx::query_as::<_, (Uuid, Uuid, Uuid)>(
+            "WITH due AS (
+                SELECT pending.document_id
+                FROM document_managed_upload_reservations AS pending
+                WHERE pending.expires_at <= statement_timestamp()
+                    AND pending.cleanup_after <= statement_timestamp()
+                    AND NOT EXISTS (SELECT 1 FROM documents WHERE documents.id = pending.document_id)
+                ORDER BY pending.cleanup_after, pending.document_id
+                LIMIT 1 FOR UPDATE SKIP LOCKED
+             ) UPDATE document_managed_upload_reservations AS pending
+             SET cleanup_after = statement_timestamp() + interval '1 minute'
+             FROM due WHERE pending.document_id = due.document_id
+             RETURNING pending.tenant_id, pending.document_id, pending.revision_id",
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx_error)?;
+        Ok(row.map(
+            |(tenant_id, document_id, revision_id)| ExpiredManagedUpload {
+                tenant_id,
+                document_id,
+                revision_id,
+            },
+        ))
+    }
+
+    async fn complete_expired_upload(
+        &self,
+        attempt: ExpiredManagedUpload,
+    ) -> Result<(), ApplicationPortError> {
+        sqlx::query(
+            "DELETE FROM document_managed_upload_reservations AS pending
+             WHERE pending.tenant_id = $1 AND pending.document_id = $2 AND pending.revision_id = $3
+               AND pending.expires_at <= clock_timestamp()
+               AND NOT EXISTS (SELECT 1 FROM documents WHERE documents.id = pending.document_id)",
+        )
+        .bind(attempt.tenant_id)
+        .bind(attempt.document_id)
+        .bind(attempt.revision_id)
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_error)?;
+        Ok(())
+    }
+}
+
+async fn consume_upload_reservation(
+    connection: &mut PgConnection,
+    command: &PersistNewDocument,
+) -> Result<(), ApplicationPortError> {
+    let document = &command.document;
+    let Some(contract_id) = document.managed_contract_id() else {
+        return Ok(());
+    };
+    let consumed = sqlx::query(
+        "DELETE FROM document_managed_upload_reservations
+         WHERE tenant_id = $1 AND document_id = $2 AND revision_id = $3
+           AND contract_id = $4 AND request_fingerprint = $5 AND expires_at > clock_timestamp()",
+    )
+    .bind(document.tenant_id())
+    .bind(document.id())
+    .bind(document.current_revision_id())
+    .bind(contract_id)
+    .bind(&command.request_fingerprint)
+    .execute(connection)
+    .await
+    .map_err(map_sqlx_error)?;
+    if consumed.rows_affected() != 1 {
+        return Err(ApplicationPortError::Failed);
+    }
+    Ok(())
+}
+
+async fn read_receipt(
+    connection: &mut PgConnection,
+    command: &PersistNewDocument,
+    replace_expired: bool,
+) -> Result<Option<CreateDocumentResult>, ApplicationPortError> {
+    let tenant = command.document.tenant_id();
+    let key = &command.idempotency_key;
+    let lock = format!("{tenant}:{key}");
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(lock)
+        .execute(&mut *connection)
+        .await
+        .map_err(map_sqlx_error)?;
+    let existing = sqlx::query_as::<_, ExistingCreateRow>(
+        "SELECT i.request_fingerprint, i.fingerprint_version,
+                i.created_at <= clock_timestamp() - interval '24 hours' AS expired,
+                d.id, d.tenant_id, d.original_filename, d.content_type,
+                d.object_key, d.status, d.version, d.content_revision,
+                d.current_revision_id, d.deletion_state, d.pre_trash_lifecycle,
+                d.size_bytes, d.created_by, d.created_at, d.updated_at, d.managed_contract_id
+         FROM document_idempotency i
+         JOIN documents d ON d.id = i.document_id AND d.tenant_id = i.tenant_id
+         WHERE i.tenant_id = $1 AND i.idempotency_key = $2",
+    )
+    .bind(tenant)
+    .bind(key)
+    .fetch_optional(&mut *connection)
+    .await
+    .map_err(map_sqlx_error)?;
+    let Some(existing) = existing else {
+        return Ok(None);
+    };
+    if existing.expired
+        && existing.managed_contract_id.is_some()
+        && command.document.managed_contract_id().is_some()
+    {
+        if replace_expired {
+            sqlx::query(
+                "DELETE FROM document_idempotency WHERE tenant_id=$1 AND idempotency_key=$2",
+            )
+            .bind(tenant)
+            .bind(key)
+            .execute(connection)
+            .await
+            .map_err(map_sqlx_error)?;
+        }
+        return Ok(None);
+    }
+    if existing.request_fingerprint != command.request_fingerprint
+        || existing.fingerprint_version != command.fingerprint_version
+    {
+        return Err(ApplicationPortError::IdempotencyConflict);
+    }
+    let document = existing.into_document()?;
+    if document.tenant_id() != tenant
+        || document.managed_contract_id() != command.document.managed_contract_id()
+    {
+        return Err(ApplicationPortError::Failed);
+    }
+    Ok(Some(CreateDocumentResult {
+        document,
+        replayed: true,
+    }))
 }
 
 #[derive(Debug, sqlx::FromRow)]
@@ -112,6 +261,7 @@ struct RepositoryDocumentRow {
     created_by: uuid::Uuid,
     created_at: chrono::DateTime<chrono::Utc>,
     updated_at: chrono::DateTime<chrono::Utc>,
+    managed_contract_id: Option<Uuid>,
 }
 
 impl RepositoryDocumentRow {
@@ -124,7 +274,7 @@ impl RepositoryDocumentRow {
         let deletion_state =
             document::domain::DocumentDeletionState::try_from(self.deletion_state.as_str())
                 .unwrap_or_else(|_| DocumentMetadata::legacy_states(status).1);
-        DocumentMetadata::rehydrate(RehydrateDocumentMetadata {
+        let mut document = DocumentMetadata::rehydrate(RehydrateDocumentMetadata {
             id: self.id,
             tenant_id: self.tenant_id,
             original_filename: self.original_filename,
@@ -144,7 +294,13 @@ impl RepositoryDocumentRow {
             created_at: self.created_at,
             updated_at: self.updated_at,
         })
-        .map_err(|_| RepositoryError::Failed)
+        .map_err(|_| RepositoryError::Failed)?;
+        if let Some(contract_id) = self.managed_contract_id {
+            document
+                .bind_managed_contract(contract_id)
+                .map_err(|_| RepositoryError::Failed)?;
+        }
+        Ok(document)
     }
 }
 
@@ -156,7 +312,7 @@ impl DocumentRepository for PostgresCreateDocumentUnitOfWork {
         document_id: uuid::Uuid,
     ) -> Result<Option<DocumentMetadata>, RepositoryError> {
         sqlx::query_as::<_, RepositoryDocumentRow>(
-            "SELECT id, tenant_id, original_filename, content_type, object_key, status, version, content_revision, current_revision_id, deletion_state, pre_trash_lifecycle, size_bytes, created_by, created_at, updated_at FROM documents WHERE tenant_id = $1 AND id = $2",
+            "SELECT id, tenant_id, original_filename, content_type, object_key, status, version, content_revision, current_revision_id, deletion_state, pre_trash_lifecycle, size_bytes, created_by, created_at, updated_at, managed_contract_id FROM documents WHERE tenant_id = $1 AND id = $2",
         )
         .bind(tenant_id)
         .bind(document_id)
@@ -229,6 +385,7 @@ impl DocumentRepository for PostgresCreateDocumentUnitOfWork {
 struct ExistingCreateRow {
     request_fingerprint: String,
     fingerprint_version: i16,
+    expired: bool,
     id: uuid::Uuid,
     tenant_id: uuid::Uuid,
     original_filename: String,
@@ -244,6 +401,7 @@ struct ExistingCreateRow {
     created_by: uuid::Uuid,
     created_at: chrono::DateTime<chrono::Utc>,
     updated_at: chrono::DateTime<chrono::Utc>,
+    managed_contract_id: Option<Uuid>,
 }
 
 impl ExistingCreateRow {
@@ -256,7 +414,7 @@ impl ExistingCreateRow {
         let deletion_state =
             document::domain::DocumentDeletionState::try_from(self.deletion_state.as_str())
                 .unwrap_or_else(|_| DocumentMetadata::legacy_states(status).1);
-        DocumentMetadata::rehydrate(RehydrateDocumentMetadata {
+        let mut document = DocumentMetadata::rehydrate(RehydrateDocumentMetadata {
             id: self.id,
             tenant_id: self.tenant_id,
             original_filename: self.original_filename,
@@ -278,7 +436,13 @@ impl ExistingCreateRow {
             created_at: self.created_at,
             updated_at: self.updated_at,
         })
-        .map_err(|_| ApplicationPortError::Failed)
+        .map_err(|_| ApplicationPortError::Failed)?;
+        if let Some(contract_id) = self.managed_contract_id {
+            document
+                .bind_managed_contract(contract_id)
+                .map_err(|_| ApplicationPortError::Failed)?;
+        }
+        Ok(document)
     }
 }
 
@@ -292,8 +456,8 @@ async fn insert_document(
             (id, tenant_id, original_filename, content_type, object_key,
              status, version, content_revision, current_revision_id,
              deletion_state, pre_trash_lifecycle, size_bytes, created_by,
-             created_at, updated_at)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+             created_at, updated_at, managed_contract_id)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
         ",
     )
     .bind(document.id())
@@ -314,6 +478,7 @@ async fn insert_document(
     .bind(document.created_by())
     .bind(document.created_at())
     .bind(document.updated_at())
+    .bind(document.managed_contract_id())
     .execute(&mut **transaction)
     .await
     .map_err(map_sqlx_error)?;
@@ -401,6 +566,15 @@ async fn insert_audit(
     let action = AuditAction::new("document.created").map_err(|_| ApplicationPortError::Failed)?;
     let resource = AuditResource::new("document", document.id().to_string())
         .map_err(|_| ApplicationPortError::Failed)?;
+    let details = if let Some(contract_id) = document.managed_contract_id() {
+        serde_json::json!({"contract_id": contract_id, "content_revision": 1})
+    } else {
+        serde_json::json!({
+            "original_filename": document.original_filename(),
+            "content_type": document.content_type(),
+            "content_revision": document.content_revision().value(),
+        })
+    };
     let event = AuditEvent::new(
         uuid::Uuid::now_v7(),
         document.tenant_id(),
@@ -420,11 +594,7 @@ async fn insert_audit(
         None,
         None,
         vec!["content_type".to_string(), "original_filename".to_string()],
-        serde_json::json!({
-            "original_filename": document.original_filename(),
-            "content_type": document.content_type(),
-            "content_revision": document.content_revision().value(),
-        }),
+        details,
         "audit.v1",
         occurred_at,
     )
@@ -451,7 +621,7 @@ async fn insert_audit(
     .await
     .map_err(map_sqlx_error)?;
     let event = event
-        .with_chain_metadata(sequence, chrono::Utc::now(), 1, Some(previous))
+        .with_microsecond_chain_metadata(sequence, chrono::Utc::now(), 1, Some(previous))
         .map_err(|_| ApplicationPortError::Failed)?;
     sqlx::query("INSERT INTO audit_events (id,tenant_id,user_id,action,resource_type,resource_id,details,created_at,occurred_at,recorded_at,stream_sequence,chain_version,operation_id,actor_type,actor_id,result,changed_fields,schema_version,previous_hash,record_hash) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)")
         .bind(event.id())
@@ -483,22 +653,34 @@ async fn insert_outbox(
     transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     document: &DocumentMetadata,
 ) -> Result<(), ApplicationPortError> {
+    let (event_type, payload) = if let Some(contract_id) = document.managed_contract_id() {
+        (
+            "document.contract-source.created.v1",
+            serde_json::json!({"document_id": document.id(), "contract_id": contract_id, "revision_id": document.current_revision_id()}),
+        )
+    } else {
+        (
+            "document.created",
+            serde_json::json!({
+                "document_id": document.id(),
+                "original_filename": document.original_filename(),
+                "content_type": document.content_type(),
+                "object_key": document.object_key(),
+                "created_by": document.created_by(),
+            }),
+        )
+    };
     sqlx::query(
         r"INSERT INTO outbox_events
            (event_id, event_type, tenant_id, aggregate_id, aggregate_type,
             payload, schema_version, occurred_at, published)
-           VALUES ($1, 'document.created', $2, $3, 'document', $4, 'v1', $5, FALSE)",
+           VALUES ($1, $2, $3, $4, 'document', $5, 'v1', $6, FALSE)",
     )
     .bind(uuid::Uuid::now_v7())
+    .bind(event_type)
     .bind(document.tenant_id().to_string())
     .bind(document.id().to_string())
-    .bind(serde_json::json!({
-        "document_id": document.id(),
-        "original_filename": document.original_filename(),
-        "content_type": document.content_type(),
-        "object_key": document.object_key(),
-        "created_by": document.created_by(),
-    }))
+    .bind(payload)
     .bind(chrono::Utc::now())
     .execute(&mut **transaction)
     .await

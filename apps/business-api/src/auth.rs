@@ -94,6 +94,7 @@ pub struct AuthenticatedPrincipal {
     roles: BTreeSet<String>,
     permissions: BTreeSet<ManagementPermission>,
     authentication_type: AuthenticationType,
+    credential_expires_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 impl AuthenticatedPrincipal {
@@ -119,6 +120,7 @@ impl AuthenticatedPrincipal {
             roles,
             permissions,
             authentication_type,
+            credential_expires_at: None,
         })
     }
 
@@ -145,6 +147,19 @@ impl AuthenticatedPrincipal {
     #[must_use]
     pub const fn authentication_type(&self) -> AuthenticationType {
         self.authentication_type
+    }
+
+    pub(crate) fn with_verified_expiration(
+        mut self,
+        expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> Self {
+        self.credential_expires_at = expires_at;
+        self
+    }
+
+    #[must_use]
+    pub const fn credential_expires_at(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+        self.credential_expires_at
     }
 
     /// The server-trusted governance grant set. PLAN-0013 §5: this is the

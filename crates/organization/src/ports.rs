@@ -280,6 +280,11 @@ pub struct UnitMemberRecord {
 /// Read-only organization queries. Everything is tenant-scoped.
 #[async_trait]
 pub trait OrganizationQueryPort: Send + Sync {
+    /// Version of the entire tenant scope tree, including removals and moves.
+    async fn authority_version(&self, _tenant_id: Uuid) -> Result<i64, OrganizationStoreError> {
+        Err(OrganizationStoreError::Unavailable)
+    }
+
     /// Fetch one unit.
     async fn get_unit(
         &self,

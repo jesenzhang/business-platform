@@ -85,26 +85,11 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       - name: trivy (filesystem vulnerability scan)
-        # Direct pinned release download instead of trivy-action: the
-        # action's installer failed silently (exit 1, no diagnostics) when
-        # the release asset fetch broke, which made the gate undiagnosable.
-        # Maintenance policy: to bump TRIVY_VERSION, recompute the checksum
-        # from the upstream trivy_<version>_checksums.txt release asset,
-        # update TRIVY_SHA256 explicitly, and re-run this job. A checksum
-        # mismatch aborts the step before trivy is ever executed.
-        env:
-          TRIVY_VERSION: 0.74.0
-          TRIVY_SHA256: 2ae6fe3ee734b7fdf11335663e18c75ea12dccc76062f09f164a3b0f8be4371a
         run: |
-          set -euo pipefail
-          curl -fsSL --retry 3 \
-            -o /tmp/trivy.tgz \
-            "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
-          printf '%s  %s\n' "$TRIVY_SHA256" /tmp/trivy.tgz | sha256sum --check - \
-            || { echo "::error::trivy tarball SHA-256 mismatch (expected ${TRIVY_SHA256})"; exit 1; }
-          tar -xzf /tmp/trivy.tgz -C /tmp trivy
-          /tmp/trivy version
-          /tmp/trivy fs --scanners vuln --severity CRITICAL,HIGH \
+          bash scripts/ci-install-trivy.sh "$RUNNER_TEMP/trivy-bin"
+          trivy="$RUNNER_TEMP/trivy-bin/trivy"
+          "$trivy" version
+          "$trivy" fs --scanners vuln --severity CRITICAL,HIGH \
             --ignore-unfixed --exit-code 1 .
 
   frontend:
@@ -145,6 +130,20 @@ jobs:
       - run: npm ci
       - run: npx playwright install --with-deps chromium
       - run: npm run test:e2e
+      - uses: dtolnay/rust-toolchain@1.94.1
+      - uses: Swatinem/rust-cache@v2
+      - name: Build the live contract browser runtime
+        working-directory: .
+        run: cargo build -p migration -p business-api -p business-worker
+      - name: Contract browser writes against the real API and worker
+        working-directory: .
+        run: node scripts/test-contract-console.mjs
+      - name: Preserve contract Chromium evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: contract-chromium-evidence
+          path: apps/business-console/test-results/contracts
 
   external-access-contracts:
     name: CLI and MCP contracts
@@ -172,47 +171,13 @@ jobs:
     name: PostgreSQL + MinIO + E2E contracts
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    services:
-      postgres:
-        image: postgres:16.4
-        env:
-          POSTGRES_USER: postgres
-          POSTGRES_PASSWORD: postgres
-          POSTGRES_DB: business_platform
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U postgres -d business_platform"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 20
-      minio:
-        # Upstream MinIO became source-only in 2025-10 and quay.io/minio/minio
-        # now denies anonymous pulls (token access.actions=[]), which is the
-        # cause of the "unauthorized: access to the requested resource" CI
-        # failure. Use a public, immutable RELEASE-tag mirror of the real
-        # MinIO server binaries; it keeps the upstream entrypoint, env vars,
-        # /minio/health/live, curl and mc. Do not switch to a moving `latest`
-        # tag or to a non-MinIO S3 implementation. Bump policy: verify the
-        # replacement tag is anonymously pullable from the registry before
-        # changing the digest/tag here.
-        image: openebs/minio:RELEASE.2024-12-18T13-15-44Z
-        env:
-          MINIO_ROOT_USER: minioadmin
-          MINIO_ROOT_PASSWORD: minioadmin
-        ports:
-          - 9000:9000
-        options: >-
-          --health-cmd "curl -f http://localhost:9000/minio/health/live"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 20
-        command: server /data
     env:
+      MINIO_IMAGE: cgr.dev/chainguard/minio@sha256:b76ffa2ab2e8ce1e2616995370c6c512c8acca40643f3c4240be6b1a67ae504c
       DATABASE_URL: postgres://postgres:postgres@localhost:5432/business_platform
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           # The final step runs check-architecture.ps1, whose PLAN-0014
           # pinned-baseline gate needs the fixed historical commit in history.
           fetch-depth: 0
@@ -220,54 +185,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: rustc --version --verbose
       - run: cargo --version
-      - name: Create private MinIO test bucket
-        # The pinned MinIO service image above also ships the matching
-        # upstream `mc` client at /usr/bin/mc; reuse that fixed tag instead of
-        # the retired quay.io/minio/mc image. `--entrypoint /usr/bin/sh` is
-        # used because the upstream image has no /bin/sh path.
-        run: |
-          docker run --network host --rm --entrypoint /usr/bin/sh openebs/minio:RELEASE.2024-12-18T13-15-44Z -c "mc alias set local http://127.0.0.1:9000 minioadmin minioadmin && mc mb --ignore-existing local/contract-test-bucket && mc anonymous set none local/contract-test-bucket"
-      - name: Apply migrations
-        run: cargo run -p migration -- --backend postgres up
-      - name: Run real infrastructure and E2E tests
-        run: |
-          cargo test -p document-sqlite --all-features
-          cargo test -p document-processing --all-features
-          cargo test -p document-processing-sqlite --all-features --tests
-          cargo test -p document-processing-postgres --test contracts --all-features -- --include-ignored --test-threads=1
-          cargo test -p document-persistence-contracts --all-features
-          cargo test -p document-postgres --test query_contracts --all-features -- --include-ignored --test-threads=1
-          cargo test -p identity-authorization-contracts --all-features
-          cargo test -p identity-sqlite --all-features --tests
-          cargo test -p organization-sqlite --all-features --tests
-          cargo test -p policy-sqlite --all-features --tests
-          cargo test -p identity-postgres --test contract --all-features -- --include-ignored --test-threads=1
-          cargo test -p organization-postgres --test contract --all-features -- --include-ignored --test-threads=1
-          cargo test -p policy-postgres --test contract --all-features -- --include-ignored --test-threads=1
-          cargo test -p identity-postgres --test perf_resolve --all-features -- --include-ignored --nocapture --test-threads=1
-          cargo test -p policy-postgres --test perf_authorize --all-features -- --include-ignored --nocapture --test-threads=1
-          cargo test -p runtime-migration --all-features
-          cargo test -p audit --all-features
-          cargo test -p data-integrity --all-features
-          cargo test -p data-repair --all-features
-          cargo test -p runtime-governance --all-features
-          cargo test -p governance-worker --all-features --test repair_worker
-          cargo test -p governance-worker --all-features --test sqlite_governance
-          cargo test -p governance-worker --all-features --test postgres_governance -- --include-ignored --test-threads=1
-          cargo test -p migration --test migration_test --all-features -- --include-ignored --test-threads=1
-          cargo test -p messaging --test outbox_reliability --all-features -- --include-ignored --test-threads=1
-          cargo test -p messaging --test inbox_idempotency --all-features -- --include-ignored --test-threads=1
-          cargo test -p object-storage --lib --all-features
-          cargo test -p object-storage --test minio_contract --all-features -- --include-ignored --test-threads=1
-          cargo test -p business-api --test documents_postgres --all-features -- --include-ignored --test-threads=1
-          cargo test -p business-api --test plan_0008_postgres_minio --all-features -- --include-ignored --test-threads=1
-          cargo test -p business-api --test e2e_admin_bootstrap_postgres --all-features -- --include-ignored --test-threads=1
-          cargo test -p ai-worker --all-features
-          cargo test -p business-worker --all-features
-          cargo test -p business-worker --test postgres_minio_processing --all-features -- --include-ignored --test-threads=1
-          bash scripts/test-postgres-minio-multiprocess.sh
-      - name: Backup/restore drill selftest (path guards, cleanup ownership)
-        run: DRILL_SELFTEST=1 bash deploy/operations/drill-backup-restore.sh
       - name: Install MinIO client (pinned release, checksum-verified)
         # dl.min.io/latest is mutable and silently changed the mc CLI surface
         # once before (removed `mc mb --force`), so the drill client is pinned
@@ -288,6 +205,157 @@ jobs:
             || { echo "::error::mc binary SHA-256 mismatch (expected ${MC_SHA256})"; exit 1; }
           chmod +x /usr/local/bin/mc
           mc --version
+      - name: Start PostgreSQL and MinIO fixtures
+        run: |
+          set -euo pipefail
+          docker build --file deploy/ci/Dockerfile.postgres --tag bp-ci-postgres .
+          docker pull "$MINIO_IMAGE"
+          postgres_id="$(docker image inspect --format '{{.Id}}' bp-ci-postgres)"
+          minio_id="$(docker image inspect --format '{{.Id}}' "$MINIO_IMAGE")"
+          echo "CI_POSTGRES_IMAGE_ID=$postgres_id" >> "$GITHUB_ENV"
+          echo "CI_MINIO_IMAGE_ID=$minio_id" >> "$GITHUB_ENV"
+          docker run --detach --name bp-ci-postgres -p 127.0.0.1:5432:5432 \
+            -e POSTGRES_USER=postgres -e POSTGRES_PASSWORD=postgres \
+            -e POSTGRES_DB=business_platform "$postgres_id"
+          docker run --detach --name bp-ci-minio -p 127.0.0.1:9000:9000 \
+            --tmpfs /data:uid=65532,gid=65532,mode=0700 \
+            -e MINIO_ROOT_USER=minioadmin -e MINIO_ROOT_PASSWORD=minioadmin \
+            "$minio_id" server /data
+          timeout 90 bash -c 'until pg_isready -h 127.0.0.1 -U postgres -d business_platform; do sleep 2; done'
+          curl -fsS --retry 20 --retry-delay 2 --retry-all-errors http://127.0.0.1:9000/minio/health/ready
+      - name: Create private MinIO test bucket
+        run: |
+          mc_config="$(mktemp -d)"
+          trap 'rm -rf "$mc_config"' EXIT
+          mc --config-dir "$mc_config" alias set local http://127.0.0.1:9000 minioadmin minioadmin
+          mc --config-dir "$mc_config" mb --ignore-existing local/contract-test-bucket
+          mc --config-dir "$mc_config" anonymous set none local/contract-test-bucket
+      - name: Apply migrations
+        run: cargo run -p migration -- --backend postgres up
+      - name: Recover Contract Outbox through real PostgreSQL and JetStream
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          archive=nats-server-v2.14.10-linux-amd64.tar.gz
+          curl --fail --silent --show-error --location --retry 3 \
+            "https://github.com/nats-io/nats-server/releases/download/v2.14.10/$archive" -o "$work/$archive"
+          printf '%s  %s\n' 464f118a8aecf293e405514c1ab2c197a5d9209e58e36a5d05ad9577e5ee9b99 "$work/$archive" | sha256sum --check
+          tar -xzf "$work/$archive" -C "$work"
+          "$work/nats-server-v2.14.10-linux-amd64/nats-server" -js -a 127.0.0.1 -p 4229 -sd "$work/jetstream" >"$work/nats.log" 2>&1 &
+          broker=$!
+          tls_broker=
+          cleanup_brokers() {
+            if [[ "$?" -ne 0 ]]; then tail -n 50 "$work/nats.log" "$work/tls/nats.log" 2>/dev/null || true; fi
+            kill "$broker" ${tls_broker:+"$tls_broker"} 2>/dev/null || true
+            wait "$broker" ${tls_broker:+"$tls_broker"} 2>/dev/null || true
+          }
+          trap cleanup_brokers EXIT
+          timeout 15 bash -c 'until (echo > /dev/tcp/127.0.0.1/4229) 2>/dev/null; do sleep 0.25; done'
+          PGPASSWORD=postgres createdb -h localhost -U postgres bp_contract_outbox
+          CONTRACT_OUTBOX_TEST_DATABASE_URL=postgres://postgres:postgres@localhost:5432/bp_contract_outbox \
+          CONTRACT_OUTBOX_TEST_NATS_URL=nats://127.0.0.1:4229 \
+          CONTRACT_OUTBOX_TEST_STORAGE="$work/objects" \
+            cargo test --locked -p business-worker --test contract_outbox contract_events_recover_with_broker_ack_and_idempotent_consumer -- --include-ignored --nocapture
+          mkdir -p "$work/tls"
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
+            -subj /CN=contract-outbox-ci-ca -addext 'basicConstraints=critical,CA:TRUE' \
+            -keyout "$work/tls/ca.key" -out "$work/tls/ca.crt" 2>"$work/tls/openssl.log"
+          openssl req -new -newkey rsa:2048 -nodes -subj /CN=contract-outbox-ci \
+            -keyout "$work/tls/server.key" -out "$work/tls/server.csr" 2>>"$work/tls/openssl.log"
+          printf 'subjectAltName=IP:127.0.0.1\nextendedKeyUsage=serverAuth\n' > "$work/tls/server.ext"
+          openssl x509 -req -days 1 -CA "$work/tls/ca.crt" -CAkey "$work/tls/ca.key" \
+            -CAcreateserial -in "$work/tls/server.csr" -extfile "$work/tls/server.ext" \
+            -out "$work/tls/server.crt" 2>>"$work/tls/openssl.log"
+
+          export CONTRACT_OUTBOX_TEST_NATS_ADMIN_PASSWORD="ci-$(openssl rand -hex 24)"
+          export CONTRACT_OUTBOX_TEST_NATS_PUBLISHER_PASSWORD="ci-$(openssl rand -hex 24)"
+          export CONTRACT_OUTBOX_TEST_NATS_DENIED_PASSWORD="ci-$(openssl rand -hex 24)"
+          cat > "$work/tls/nats.conf" <<EOF
+          host: 127.0.0.1
+          port: 4230
+          jetstream { store_dir: "$work/tls/jetstream" }
+          tls {
+            cert_file: "$work/tls/server.crt"
+            key_file: "$work/tls/server.key"
+          }
+          authorization {
+            users: [
+              { user: "fixture-admin", password: "$CONTRACT_OUTBOX_TEST_NATS_ADMIN_PASSWORD" },
+              {
+                user: "contract-publisher", password: "$CONTRACT_OUTBOX_TEST_NATS_PUBLISHER_PASSWORD"
+                permissions {
+                  publish: { allow: ["business.contract.events.v1", "\$JS.API.STREAM.INFO.BUSINESS_CONTRACT_V1"] }
+                  subscribe: { allow: ["_INBOX.BP_CONTRACT_PUBLISHER.>"] }
+                }
+              },
+              {
+                user: "contract-denied", password: "$CONTRACT_OUTBOX_TEST_NATS_DENIED_PASSWORD"
+                permissions {
+                  publish: { deny: [">"] }
+                  subscribe: { allow: ["_INBOX.BP_CONTRACT_PUBLISHER.>"] }
+                }
+              }
+            ]
+          }
+          EOF
+          "$work/nats-server-v2.14.10-linux-amd64/nats-server" -c "$work/tls/nats.conf" >"$work/tls/nats.log" 2>&1 &
+          tls_broker=$!
+          timeout 15 bash -c 'until (echo > /dev/tcp/127.0.0.1/4230) 2>/dev/null; do sleep 0.25; done'
+          PGPASSWORD=postgres createdb -h localhost -U postgres bp_contract_outbox_tls
+          CONTRACT_OUTBOX_TEST_TLS_DATABASE_URL=postgres://postgres:postgres@localhost:5432/bp_contract_outbox_tls \
+          CONTRACT_OUTBOX_TEST_TLS_NATS_URL=tls://127.0.0.1:4230 \
+          CONTRACT_OUTBOX_TEST_TLS_CA="$work/tls/ca.crt" \
+          CONTRACT_OUTBOX_TEST_STORAGE="$work/objects" \
+            cargo test --locked -p business-worker --test contract_outbox real_contract_outbox_production_tls_requires_scoped_jetstream_permissions -- --include-ignored --nocapture
+      - name: Run real infrastructure and E2E tests
+        run: |
+          cargo test -p document-sqlite --all-features
+          cargo test -p document-processing --all-features
+          cargo test -p document-processing-sqlite --all-features --tests
+          cargo test -p document-processing-postgres --test contracts --all-features -- --include-ignored --test-threads=1
+          cargo test -p document-persistence-contracts --all-features
+          cargo test -p document-postgres --test query_contracts --all-features -- --include-ignored --test-threads=1
+          cargo test -p identity-authorization-contracts --all-features
+          cargo test -p identity-sqlite --all-features --tests
+          cargo test -p organization-sqlite --all-features --tests
+          cargo test -p policy-sqlite --all-features --tests
+          cargo test -p identity-postgres --test contract --all-features -- --include-ignored --test-threads=1
+          cargo test -p organization-postgres --test contract --all-features -- --include-ignored --test-threads=1
+          cargo test -p policy-postgres --test contract --all-features -- --include-ignored --test-threads=1
+          cargo test -p identity-postgres --test perf_resolve --all-features -- --include-ignored --nocapture --test-threads=1
+          cargo test -p policy-postgres --test perf_authorize --all-features -- --include-ignored --nocapture --test-threads=1
+          cargo test -p runtime-migration --all-features
+          cargo test -p audit --all-features
+          cargo test -p audit-postgres --test timestamp_round_trip --all-features -- --include-ignored
+          cargo test -p business-api --test contract_persistence --all-features -- --include-ignored --test-threads=1
+          cargo test -p business-api --test contract_policy --all-features -- --include-ignored --test-threads=1
+          cargo test -p business-api --lib --all-features authority_snapshot_real_postgres -- --include-ignored --test-threads=1
+          cargo test -p business-api --test contract_processing --all-features -- --include-ignored --test-threads=1
+          cargo test -p business-api --test contract_http --all-features postgres_http -- --include-ignored --test-threads=1
+          cargo test -p data-integrity --all-features
+          cargo test -p data-repair --all-features
+          cargo test -p runtime-governance --all-features
+          cargo test -p governance-worker --all-features --test repair_worker
+          cargo test -p governance-worker --all-features --test sqlite_governance
+          cargo test -p governance-worker --all-features --test postgres_governance -- --include-ignored --test-threads=1
+          cargo test -p migration --test migration_test --all-features -- --include-ignored --test-threads=1
+          cargo test -p messaging --test outbox_reliability --all-features -- --include-ignored --test-threads=1
+          cargo test -p messaging --test inbox_idempotency --all-features -- --include-ignored --test-threads=1
+          cargo test -p object-storage --lib --all-features
+          cargo test -p object-storage --test minio_contract --all-features -- --include-ignored --test-threads=1
+          cargo test -p business-api --test documents_postgres --all-features -- --include-ignored --test-threads=1
+          cargo test -p business-api --test plan_0008_postgres_minio --all-features -- --include-ignored --test-threads=1
+          cargo test -p business-api --test e2e_admin_bootstrap_postgres --all-features -- --include-ignored --test-threads=1
+          cargo test -p ai-worker --all-features
+          cargo test -p business-worker --all-features
+          cargo build -p business-worker -p ai-worker -p business-cli -p agent-adapter --all-features
+          PLAN0017_TEST_BUSINESS_WORKER_BIN="$PWD/target/debug/business-worker" PLAN0017_TEST_BUSINESS_CLI_BIN="$PWD/target/debug/business-cli" PLAN0017_TEST_AGENT_ADAPTER_BIN="$PWD/target/debug/agent-adapter" cargo test -p business-api --test contract_http --all-features real_inline_worker_review_apply_and_sign -- --include-ignored --test-threads=1
+          PGPASSWORD=postgres createdb -h localhost -U postgres bp_contract_combined
+          DATABASE_URL=postgres://postgres:postgres@localhost:5432/bp_contract_combined PLAN0017_TEST_BUSINESS_WORKER_BIN="$PWD/target/debug/business-worker" PLAN0017_TEST_AI_WORKER_BIN="$PWD/target/debug/ai-worker" PLAN0017_TEST_BUSINESS_CLI_BIN="$PWD/target/debug/business-cli" PLAN0017_TEST_AGENT_ADAPTER_BIN="$PWD/target/debug/agent-adapter" cargo test -p business-api --test contract_http --all-features real_postgres_minio_separate_workers_review_apply_and_sign -- --include-ignored --test-threads=1
+          cargo test -p business-worker --test postgres_minio_processing --all-features -- --include-ignored --test-threads=1
+          bash scripts/test-postgres-minio-multiprocess.sh
+      - name: Backup/restore drill selftest (path guards, cleanup ownership)
+        run: DRILL_SELFTEST=1 bash deploy/operations/drill-backup-restore.sh
       - name: Backup/restore drill (PostgreSQL + MinIO, unique drill-owned targets)
         env:
           MC_ALIAS_HOST: http://127.0.0.1:9000
@@ -300,3 +368,108 @@ jobs:
         run: |
           ./scripts/check-architecture.ps1
           git diff --check
+      - name: Scan the actual integration fixtures
+        if: always() && env.CI_POSTGRES_IMAGE_ID != '' && env.CI_MINIO_IMAGE_ID != ''
+        run: |
+          bash scripts/ci-install-trivy.sh "$RUNNER_TEMP/trivy-bin"
+          scan="$RUNNER_TEMP/trivy-bin/trivy"
+          status=0
+          bash scripts/ci-scan-image.sh "$scan" "$CI_POSTGRES_IMAGE_ID" "$RUNNER_TEMP/fixture-scans/postgres" || status=1
+          bash scripts/ci-scan-image.sh "$scan" "$CI_MINIO_IMAGE_ID" "$RUNNER_TEMP/fixture-scans/minio" || status=1
+          exit "$status"
+      - name: Preserve infrastructure image evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: integration-image-scans
+          path: ${{ runner.temp }}/fixture-scans
+      - name: Fixture readiness diagnostics
+        if: failure()
+        run: |
+          docker logs --tail 30 bp-ci-postgres || true
+          docker logs --tail 30 bp-ci-minio || true
+
+  release-images:
+    name: Release image (${{ matrix.image }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: business-api
+            dockerfile: deploy/Dockerfile
+          - image: rust-runtime
+            dockerfile: deploy/Dockerfile.rust-app
+          - image: business-console
+            dockerfile: deploy/Dockerfile.frontend
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Build Linux amd64 from the candidate SHA
+        env:
+          IMAGE: ${{ matrix.image }}
+          DOCKERFILE: ${{ matrix.dockerfile }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/release-scan"
+          args=()
+          if [[ "$IMAGE" == business-console ]]; then args+=(--build-arg VITE_BUSINESS_API_TOKEN=); fi
+          docker buildx build --load --platform linux/amd64 \
+            --metadata-file "$RUNNER_TEMP/release-scan/build.json" \
+            --label "org.opencontainers.image.revision=$(git rev-parse HEAD)" \
+            "${args[@]}" --tag "bp-release:$IMAGE" --file "$DOCKERFILE" .
+          image_id="$(docker image inspect --format '{{.Id}}' "bp-release:$IMAGE")"
+          test "$image_id" = "$(jq -er '."containerimage.config.digest"' "$RUNNER_TEMP/release-scan/build.json")"
+          echo "RELEASE_IMAGE_ID=$image_id" >> "$GITHUB_ENV"
+      - name: Verify non-root Rust runtime and Console HTTP
+        env:
+          IMAGE: ${{ matrix.image }}
+        run: |
+          case "$IMAGE" in
+            business-api|rust-runtime)
+              docker run --rm --entrypoint /bin/sh "$RELEASE_IMAGE_ID" -ec '
+                test "$(id -u)" != 0
+                /lib64/ld-linux-x86-64.so.2 --list /app/business-api
+                for bin in /app/business-worker /app/ai-worker /app/migration /app/agent-adapter; do
+                  if [ -f "$bin" ]; then /lib64/ld-linux-x86-64.so.2 --list "$bin"; fi
+                done
+              '
+              ;;
+            business-console)
+              container="$(docker run --detach -p 127.0.0.1::4173 "$RELEASE_IMAGE_ID")"
+              cleanup() {
+                if [[ "$?" -ne 0 ]]; then docker logs "$container"; fi
+                docker rm --force "$container" >/dev/null
+              }
+              trap cleanup EXIT
+              test "$(docker exec "$container" id -u)" != 0
+              endpoint="$(docker port "$container" 4173/tcp)"
+              page="$(curl -fsS --retry 10 --retry-delay 1 --retry-all-errors "http://$endpoint/")"
+              grep -F '<div id="root"></div>' <<< "$page"
+              ;;
+          esac
+      - name: Verify the standalone API fails closed without production OIDC
+        if: matrix.image == 'business-api'
+        run: |
+          if output="$(timeout 20 docker run --rm --network none \
+              -e BUSINESS_API__DATABASE__URL=postgres://127.0.0.1/unused \
+              "$RELEASE_IMAGE_ID" 2>&1)"; then
+            echo "::error::The API started without production authentication"
+            exit 1
+          else
+            status=$?
+          fi
+          test "$status" = 1
+          grep -F 'auth.audience must be configured in production' <<< "$output"
+      - name: Scan the built release image
+        if: always() && env.RELEASE_IMAGE_ID != ''
+        run: |
+          bash scripts/ci-install-trivy.sh "$RUNNER_TEMP/trivy-bin"
+          bash scripts/ci-scan-image.sh "$RUNNER_TEMP/trivy-bin/trivy" "$RELEASE_IMAGE_ID" "$RUNNER_TEMP/release-scan"
+      - name: Preserve release image evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-image-${{ matrix.image }}
+          path: ${{ runner.temp }}/release-scan

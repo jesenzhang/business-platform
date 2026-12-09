@@ -1128,6 +1128,16 @@ impl OrganizationCommandPort for PostgresOrganizationStore {
 
 #[async_trait]
 impl OrganizationQueryPort for PostgresOrganizationStore {
+    async fn authority_version(&self, tenant_id: Uuid) -> Result<i64, OrganizationStoreError> {
+        sqlx::query_scalar(
+            "SELECT COALESCE((SELECT version FROM organization_authority WHERE tenant_id=$1),0)",
+        )
+        .bind(tenant_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(map_sqlx_error)
+    }
+
     async fn get_unit(
         &self,
         tenant_id: Uuid,

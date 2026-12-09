@@ -180,6 +180,22 @@ impl ExtractionCandidate {
     pub const fn document_revision_id(&self) -> Option<Uuid> {
         self.document_revision_id
     }
+
+    /// Recover the exact immutable source from the candidate's owning job.
+    pub(crate) fn bind_document_revision(
+        &mut self,
+        revision_id: Uuid,
+    ) -> Result<(), super::error::ExtractionError> {
+        if revision_id.is_nil()
+            || self
+                .document_revision_id
+                .is_some_and(|existing| existing != revision_id)
+        {
+            return Err(super::error::ExtractionError::SourceRevisionMismatch);
+        }
+        self.document_revision_id = Some(revision_id);
+        Ok(())
+    }
     #[must_use]
     pub const fn version(&self) -> i64 {
         self.version

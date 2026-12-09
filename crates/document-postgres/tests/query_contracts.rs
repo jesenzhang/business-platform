@@ -2,6 +2,8 @@
 
 use std::sync::Arc;
 
+use document::ports::{ApplicationPortError, CreateDocumentUnitOfWork, PersistNewDocument};
+
 #[tokio::test]
 #[ignore = "requires PostgreSQL"]
 async fn postgres_satisfies_shared_document_persistence_contract() {
@@ -75,4 +77,78 @@ async fn postgres_satisfies_shared_document_persistence_contract() {
     .await;
     let Ok(plan) = plan else { unreachable!() };
     assert!(plan.join(" ").contains("idx_documents_tenant_created_id"));
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn postgres_rejects_replay_with_a_misbound_tenant() {
+    let database_url =
+        std::env::var("DATABASE_URL").expect("DATABASE_URL must point to a test database");
+    let pool = sqlx::PgPool::connect(&database_url)
+        .await
+        .expect("connect to the test database");
+    runtime_migration::MIGRATOR
+        .run(&pool)
+        .await
+        .expect("apply PostgreSQL Document fixture migrations");
+    let store = document_postgres::PostgresCreateDocumentUnitOfWork::new(pool.clone());
+    let user = uuid::Uuid::now_v7();
+    let command_for = |tenant| PersistNewDocument {
+        document: document::domain::DocumentMetadata::create(
+            tenant,
+            "tenant-binding.pdf".to_owned(),
+            "application/pdf".to_owned(),
+            "uploads/tenant-binding.pdf".to_owned(),
+            user,
+            Some(1),
+        )
+        .expect("build a Document fixture"),
+        idempotency_key: "tenant-binding".to_owned(),
+        request_fingerprint: "a".repeat(64),
+        fingerprint_version: 1,
+        initial_revision_sha256: None,
+    };
+    let foreign_tenant = uuid::Uuid::now_v7();
+    let foreign = command_for(foreign_tenant);
+    let tenant = uuid::Uuid::now_v7();
+    let local = command_for(tenant);
+    assert!(store.execute(foreign.clone()).await.is_ok());
+    assert!(store.execute(local.clone()).await.is_ok());
+
+    // The legacy FK checks the document ID but cannot enforce its tenant.
+    let update =
+        sqlx::query("UPDATE document_idempotency SET document_id = $1 WHERE tenant_id = $2")
+            .bind(foreign.document.id())
+            .bind(tenant)
+            .execute(&pool)
+            .await
+            .expect("write malformed fixture association");
+    assert_eq!(update.rows_affected(), 1);
+    let replay = store.execute(command_for(tenant)).await;
+
+    let counts = sqlx::query_as::<_, (i64, i64, i64, i64, i64)>(
+        "SELECT (SELECT COUNT(*) FROM documents WHERE tenant_id = $1), \
+         (SELECT COUNT(*) FROM document_revisions WHERE tenant_id = $1), \
+         (SELECT COUNT(*) FROM audit_events WHERE tenant_id = $1), \
+         (SELECT COUNT(*) FROM outbox_events WHERE tenant_id = $1::uuid::text), \
+         (SELECT COUNT(*) FROM document_idempotency WHERE tenant_id = $1)",
+    )
+    .bind(tenant)
+    .fetch_one(&pool)
+    .await
+    .expect("read side effects for the test tenant");
+    sqlx::query("UPDATE document_idempotency SET document_id = $1 WHERE tenant_id = $2")
+        .bind(local.document.id())
+        .bind(tenant)
+        .execute(&pool)
+        .await
+        .expect("restore the fixture association");
+    // Later CI suites expect no undispatched events from earlier tenants.
+    sqlx::query("DELETE FROM outbox_events WHERE tenant_id = ANY($1)")
+        .bind([tenant.to_string(), foreign_tenant.to_string()].as_slice())
+        .execute(&pool)
+        .await
+        .expect("remove test outbox events");
+    assert_eq!(replay, Err(ApplicationPortError::Failed));
+    assert_eq!(counts, (1, 1, 1, 1, 1));
 }

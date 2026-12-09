@@ -25,9 +25,16 @@ uuid = { workspace = true }
 async-trait = { workspace = true }
 serde_json = { workspace = true }
 bytes = { workspace = true }
+messaging = { path = "../../crates/messaging" }
+async-nats = { version = "=0.53.0", default-features = false, features = ["jetstream", "ring"] }
+url = { workspace = true }
 
 [dev-dependencies]
 bytes = { workspace = true }
+runtime-migration = { workspace = true }
+futures-util = { workspace = true }
+contract = { workspace = true }
+contract-persistence = { workspace = true }
 
 [lints]
 workspace = true

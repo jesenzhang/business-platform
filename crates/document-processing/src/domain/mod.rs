@@ -1,5 +1,6 @@
 mod artifact;
 mod candidate;
+pub mod contract_profile;
 mod error;
 mod events;
 mod job;
@@ -21,5 +22,5 @@ pub use job::{
 };
 pub use pipeline::{
     extract_text_artifact, DeterministicLocalExtractor, DocumentFieldExtractor, ExtractionRequest,
-    TextArtifact, TextCheckpoint,
+    FieldExtractionProfile, TextArtifact, TextCheckpoint,
 };

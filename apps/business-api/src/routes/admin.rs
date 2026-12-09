@@ -32,6 +32,8 @@ use crate::platform_authorization::authorize_governance;
 use crate::state::{AppState, GovernanceServices};
 use policy::application::AuthorizationContext;
 
+use super::{contracts::ContractRequest, governance_visibility::GovernanceVisibility};
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScanRequest {
@@ -173,50 +175,64 @@ fn map_repair_error(error: data_repair::RepairError) -> ApiError {
     }
 }
 
-pub async fn create_scan(
+pub(super) async fn create_scan(
     axum::Extension(auth): axum::Extension<TenantContext>,
     State(state): State<Arc<AppState>>,
     axum::Extension(authz): axum::Extension<AuthorizationContext>,
+    managed: Option<ContractRequest>,
     Json(body): Json<ScanRequest>,
 ) -> Result<Response, ApiError> {
     authorize_governance(&state, &authz, ManagementPermission::IntegrityScan).await?;
     let (tenant_id, user_id) = context(&auth)?;
     let services = governance(&state)?;
+    let scope = IntegrityScanScope {
+        tenant_id: Some(tenant_id),
+        resource_type: body.resource_type,
+        resource_id: body.resource_id,
+    }
+    .normalized_for_processing()
+    .map_err(|_| ApiError::validation("invalid processing scan scope"))?;
+    if !GovernanceVisibility::new(managed.as_ref(), services, tenant_id)
+        .scan(&scope)
+        .await?
+    {
+        return Err(ApiError::from(shared_kernel::error::AppError::Forbidden(
+            "scan scope is unavailable".to_owned(),
+        )));
+    }
     let report = services
         .scans
-        .run(
-            IntegrityScanScope {
-                tenant_id: Some(tenant_id),
-                resource_type: body.resource_type,
-                resource_id: body.resource_id,
-            },
-            user_id,
-        )
+        .run(scope, user_id)
         .await
         .map_err(|_| map_integrity_error(data_integrity::IntegrityError::Persistence))?;
+    if !GovernanceVisibility::new(managed.as_ref(), services, tenant_id)
+        .scan(&report.run.scope)
+        .await?
+    {
+        return Err(ApiError::not_found("integrity_scan", report.run.id));
+    }
     Ok((StatusCode::CREATED, Json(ApiResponse::ok(report.run))).into_response())
 }
 
-pub async fn list_scans(
+pub(super) async fn list_scans(
     axum::Extension(auth): axum::Extension<TenantContext>,
     State(state): State<Arc<AppState>>,
     axum::Extension(authz): axum::Extension<AuthorizationContext>,
+    managed: Option<ContractRequest>,
 ) -> Result<Response, ApiError> {
     authorize_governance(&state, &authz, ManagementPermission::IntegrityRead).await?;
     let (tenant_id, _) = context(&auth)?;
     let services = governance(&state)?;
-    let runs = services
-        .integrity_queries
-        .list_scan_runs(Some(tenant_id), default_limit())
-        .await
-        .map_err(map_integrity_error)?;
-    Ok((StatusCode::OK, Json(ApiResponse::ok(runs))).into_response())
+    let mut visibility = GovernanceVisibility::new(managed.as_ref(), services, tenant_id);
+    let visible = visibility.scans(default_limit()).await?;
+    Ok((StatusCode::OK, Json(ApiResponse::ok(visible))).into_response())
 }
 
-pub async fn get_scan(
+pub(super) async fn get_scan(
     axum::Extension(auth): axum::Extension<TenantContext>,
     State(state): State<Arc<AppState>>,
     axum::Extension(authz): axum::Extension<AuthorizationContext>,
+    managed: Option<ContractRequest>,
     Path(id): Path<Uuid>,
 ) -> Result<Response, ApiError> {
     authorize_governance(&state, &authz, ManagementPermission::IntegrityRead).await?;
@@ -228,23 +244,26 @@ pub async fn get_scan(
         .await
         .map_err(map_integrity_error)?
         .ok_or_else(|| ApiError::not_found("integrity_scan", id))?;
+    let run = GovernanceVisibility::new(managed.as_ref(), services, tenant_id)
+        .readable_scan(run)
+        .await?
+        .ok_or_else(|| ApiError::not_found("integrity_scan", id))?;
     Ok((StatusCode::OK, Json(ApiResponse::ok(run))).into_response())
 }
 
-pub async fn list_findings(
+pub(super) async fn list_findings(
     axum::Extension(auth): axum::Extension<TenantContext>,
     State(state): State<Arc<AppState>>,
     axum::Extension(authz): axum::Extension<AuthorizationContext>,
+    managed: Option<ContractRequest>,
     Query(query): Query<FindingListQuery>,
 ) -> Result<Response, ApiError> {
     authorize_governance(&state, &authz, ManagementPermission::IntegrityRead).await?;
     let (tenant_id, _) = context(&auth)?;
     let services = governance(&state)?;
-    let findings = services
-        .integrity_queries
-        .list_findings(tenant_id, query.status, query.limit)
-        .await
-        .map_err(map_integrity_error)?;
+    let (findings, _) = GovernanceVisibility::new(managed.as_ref(), services, tenant_id)
+        .findings(query.status, Some(query.limit))
+        .await?;
     Ok((
         StatusCode::OK,
         Json(ApiResponse::ok(contracts::Page {
@@ -258,10 +277,11 @@ pub async fn list_findings(
         .into_response())
 }
 
-pub async fn get_finding(
+pub(super) async fn get_finding(
     axum::Extension(auth): axum::Extension<TenantContext>,
     State(state): State<Arc<AppState>>,
     axum::Extension(authz): axum::Extension<AuthorizationContext>,
+    managed: Option<ContractRequest>,
     Path(id): Path<Uuid>,
 ) -> Result<Response, ApiError> {
     authorize_governance(&state, &authz, ManagementPermission::IntegrityRead).await?;
@@ -274,6 +294,7 @@ pub async fn get_finding(
         .map_err(map_integrity_error)?
         .filter(|finding| finding.tenant_id() == tenant_id)
         .ok_or_else(|| ApiError::not_found("integrity_finding", id))?;
+    require_finding_scope(managed.as_ref(), services, &finding).await?;
     Ok((
         StatusCode::OK,
         Json(ApiResponse::ok(crate::routes::public_dto::finding(
@@ -281,6 +302,43 @@ pub async fn get_finding(
         ))),
     )
         .into_response())
+}
+
+async fn require_finding_scope(
+    managed: Option<&ContractRequest>,
+    services: &GovernanceServices,
+    finding: &IntegrityFinding,
+) -> Result<(), ApiError> {
+    if !GovernanceVisibility::new(managed, services, finding.tenant_id())
+        .resource(finding.resource_type(), finding.resource_id())
+        .await?
+    {
+        return Err(ApiError::not_found("integrity_finding", finding.id()));
+    }
+    Ok(())
+}
+
+async fn load_visible_repair(
+    managed: Option<&ContractRequest>,
+    services: &GovernanceServices,
+    tenant_id: Uuid,
+    id: Uuid,
+) -> Result<RepairRun, ApiError> {
+    let run = services
+        .repair_persistence
+        .load_run(id)
+        .await
+        .map_err(map_repair_error)?
+        .filter(|run| run.tenant_id() == tenant_id)
+        .ok_or_else(|| ApiError::not_found("repair_run", id))?;
+    let target = &run.command().target;
+    if !GovernanceVisibility::new(managed, services, tenant_id)
+        .resource(&target.resource_type, &target.resource_id)
+        .await?
+    {
+        return Err(ApiError::not_found("repair_run", id));
+    }
+    Ok(run)
 }
 
 fn command(body: RepairRequest, tenant_id: Uuid, user_id: Uuid) -> RepairCommand {
@@ -314,10 +372,11 @@ fn validate_target(command: &RepairCommand, finding: &IntegrityFinding) -> Resul
     Ok(())
 }
 
-pub async fn dry_run_repair(
+pub(super) async fn dry_run_repair(
     axum::Extension(auth): axum::Extension<TenantContext>,
     State(state): State<Arc<AppState>>,
     axum::Extension(authz): axum::Extension<AuthorizationContext>,
+    managed: Option<ContractRequest>,
     Json(body): Json<RepairRequest>,
 ) -> Result<Response, ApiError> {
     authorize_governance(&state, &authz, ManagementPermission::RepairDryRun).await?;
@@ -331,6 +390,7 @@ pub async fn dry_run_repair(
         .map_err(map_integrity_error)?
         .filter(|finding| finding.tenant_id() == tenant_id)
         .ok_or_else(|| ApiError::not_found("integrity_finding", command.integrity_finding_id))?;
+    require_finding_scope(managed.as_ref(), services, &finding).await?;
     if finding.rule_id().is_empty() {
         return Err(ApiError::validation("invalid integrity finding"));
     }
@@ -356,10 +416,11 @@ pub async fn dry_run_repair(
     Ok((StatusCode::OK, Json(ApiResponse::ok(preview))).into_response())
 }
 
-pub async fn create_repair(
+pub(super) async fn create_repair(
     axum::Extension(auth): axum::Extension<TenantContext>,
     State(state): State<Arc<AppState>>,
     axum::Extension(authz): axum::Extension<AuthorizationContext>,
+    managed: Option<ContractRequest>,
     Json(body): Json<RepairRequest>,
 ) -> Result<Response, ApiError> {
     authorize_governance(&state, &authz, ManagementPermission::RepairExecute).await?;
@@ -373,6 +434,7 @@ pub async fn create_repair(
         .map_err(map_integrity_error)?
         .filter(|finding| finding.tenant_id() == tenant_id)
         .ok_or_else(|| ApiError::not_found("integrity_finding", command.integrity_finding_id))?;
+    require_finding_scope(managed.as_ref(), services, &finding).await?;
     if matches!(
         finding.status(),
         FindingStatus::Repaired | FindingStatus::FalsePositive | FindingStatus::Stale
@@ -443,42 +505,32 @@ pub async fn create_repair(
     Ok((status, Json(ApiResponse::ok(result.run))).into_response())
 }
 
-pub async fn get_repair(
+pub(super) async fn get_repair(
     axum::Extension(auth): axum::Extension<TenantContext>,
     State(state): State<Arc<AppState>>,
     axum::Extension(authz): axum::Extension<AuthorizationContext>,
+    managed: Option<ContractRequest>,
     Path(id): Path<Uuid>,
 ) -> Result<Response, ApiError> {
     authorize_governance(&state, &authz, ManagementPermission::RepairExecute).await?;
     let (tenant_id, _) = context(&auth)?;
     let services = governance(&state)?;
-    let run = services
-        .repair_persistence
-        .load_run(id)
-        .await
-        .map_err(map_repair_error)?
-        .filter(|run| run.tenant_id() == tenant_id)
-        .ok_or_else(|| ApiError::not_found("repair_run", id))?;
+    let run = load_visible_repair(managed.as_ref(), services, tenant_id, id).await?;
     Ok((StatusCode::OK, Json(ApiResponse::ok(run))).into_response())
 }
 
-pub async fn approve_repair(
+pub(super) async fn approve_repair(
     axum::Extension(auth): axum::Extension<TenantContext>,
     State(state): State<Arc<AppState>>,
     axum::Extension(authz): axum::Extension<AuthorizationContext>,
+    managed: Option<ContractRequest>,
     Path(id): Path<Uuid>,
     Json(body): Json<ApprovalRequest>,
 ) -> Result<Response, ApiError> {
     authorize_governance(&state, &authz, ManagementPermission::RepairApprove).await?;
     let (tenant_id, approver) = context(&auth)?;
     let services = governance(&state)?;
-    let run = services
-        .repair_persistence
-        .load_run(id)
-        .await
-        .map_err(map_repair_error)?
-        .filter(|run| run.tenant_id() == tenant_id)
-        .ok_or_else(|| ApiError::not_found("repair_run", id))?;
+    let run = load_visible_repair(managed.as_ref(), services, tenant_id, id).await?;
     let run = services
         .repair_persistence
         .approve_repair(
@@ -494,23 +546,18 @@ pub async fn approve_repair(
     Ok((StatusCode::OK, Json(ApiResponse::ok(run))).into_response())
 }
 
-pub async fn execute_repair(
+pub(super) async fn execute_repair(
     axum::Extension(auth): axum::Extension<TenantContext>,
     State(state): State<Arc<AppState>>,
     axum::Extension(authz): axum::Extension<AuthorizationContext>,
+    managed: Option<ContractRequest>,
     Path(id): Path<Uuid>,
     Json(body): Json<RepairTransitionRequest>,
 ) -> Result<Response, ApiError> {
     authorize_governance(&state, &authz, ManagementPermission::RepairExecute).await?;
     let (tenant_id, _) = context(&auth)?;
     let services = governance(&state)?;
-    let run = services
-        .repair_persistence
-        .load_run(id)
-        .await
-        .map_err(map_repair_error)?
-        .filter(|run| run.tenant_id() == tenant_id)
-        .ok_or_else(|| ApiError::not_found("repair_run", id))?;
+    let run = load_visible_repair(managed.as_ref(), services, tenant_id, id).await?;
     let run = services
         .repair_persistence
         .execute_repair(tenant_id, run.id(), body.expected_version, run.status())
@@ -519,23 +566,18 @@ pub async fn execute_repair(
     Ok((StatusCode::OK, Json(ApiResponse::ok(run))).into_response())
 }
 
-pub async fn cancel_repair(
+pub(super) async fn cancel_repair(
     axum::Extension(auth): axum::Extension<TenantContext>,
     State(state): State<Arc<AppState>>,
     axum::Extension(authz): axum::Extension<AuthorizationContext>,
+    managed: Option<ContractRequest>,
     Path(id): Path<Uuid>,
     Json(body): Json<RepairTransitionRequest>,
 ) -> Result<Response, ApiError> {
     authorize_governance(&state, &authz, ManagementPermission::RepairCancel).await?;
     let (tenant_id, _) = context(&auth)?;
     let services = governance(&state)?;
-    let run = services
-        .repair_persistence
-        .load_run(id)
-        .await
-        .map_err(map_repair_error)?
-        .filter(|run| run.tenant_id() == tenant_id)
-        .ok_or_else(|| ApiError::not_found("repair_run", id))?;
+    let run = load_visible_repair(managed.as_ref(), services, tenant_id, id).await?;
     let run = services
         .repair_persistence
         .cancel_repair(tenant_id, run.id(), body.expected_version, run.status())
@@ -544,23 +586,18 @@ pub async fn cancel_repair(
     Ok((StatusCode::OK, Json(ApiResponse::ok(run))).into_response())
 }
 
-pub async fn resume_repair(
+pub(super) async fn resume_repair(
     axum::Extension(auth): axum::Extension<TenantContext>,
     State(state): State<Arc<AppState>>,
     axum::Extension(authz): axum::Extension<AuthorizationContext>,
+    managed: Option<ContractRequest>,
     Path(id): Path<Uuid>,
     Json(body): Json<RepairTransitionRequest>,
 ) -> Result<Response, ApiError> {
     authorize_governance(&state, &authz, ManagementPermission::RepairExecute).await?;
     let (tenant_id, _) = context(&auth)?;
     let services = governance(&state)?;
-    let run = services
-        .repair_persistence
-        .load_run(id)
-        .await
-        .map_err(map_repair_error)?
-        .filter(|run| run.tenant_id() == tenant_id)
-        .ok_or_else(|| ApiError::not_found("repair_run", id))?;
+    let run = load_visible_repair(managed.as_ref(), services, tenant_id, id).await?;
     let run = services
         .repair_persistence
         .resume_repair(tenant_id, run.id(), body.expected_version, run.status())
@@ -592,10 +629,11 @@ fn encode_cursor(cursor: Option<audit::AuditCursor>) -> Result<Option<String>, A
         .transpose()
 }
 
-pub async fn list_audit_events(
+pub(super) async fn list_audit_events(
     axum::Extension(auth): axum::Extension<TenantContext>,
     State(state): State<Arc<AppState>>,
     axum::Extension(authz): axum::Extension<AuthorizationContext>,
+    managed: Option<ContractRequest>,
     Query(query): Query<AuditQueryParams>,
 ) -> Result<Response, ApiError> {
     authorize_governance(&state, &authz, ManagementPermission::AuditRead).await?;
@@ -616,15 +654,10 @@ pub async fn list_audit_events(
         cursor: parse_cursor(query.cursor)?,
         limit: query.limit,
     };
-    let page = governance(&state)?
-        .audit_queries
-        .list(request)
-        .await
-        .map_err(|_| {
-            ApiError::from(shared_kernel::error::AppError::Database(
-                "audit query failed".to_string(),
-            ))
-        })?;
+    let services = governance(&state)?;
+    let page = GovernanceVisibility::new(managed.as_ref(), services, tenant_id)
+        .audit_page(request)
+        .await?;
     let response = AuditPageResponse {
         items: page
             .items
@@ -636,15 +669,17 @@ pub async fn list_audit_events(
     Ok((StatusCode::OK, Json(ApiResponse::ok(response))).into_response())
 }
 
-pub async fn get_audit_event(
+pub(super) async fn get_audit_event(
     axum::Extension(auth): axum::Extension<TenantContext>,
     State(state): State<Arc<AppState>>,
     axum::Extension(authz): axum::Extension<AuthorizationContext>,
+    managed: Option<ContractRequest>,
     Path(id): Path<Uuid>,
 ) -> Result<Response, ApiError> {
     authorize_governance(&state, &authz, ManagementPermission::AuditRead).await?;
     let (tenant_id, _) = context(&auth)?;
-    let event = governance(&state)?
+    let services = governance(&state)?;
+    let event = services
         .audit_queries
         .get(tenant_id, id)
         .await
@@ -654,6 +689,12 @@ pub async fn get_audit_event(
             ))
         })?
         .ok_or_else(|| ApiError::not_found("audit_event", id))?;
+    if !GovernanceVisibility::new(managed.as_ref(), services, tenant_id)
+        .audit(&event)
+        .await?
+    {
+        return Err(ApiError::not_found("audit_event", id));
+    }
     Ok((
         StatusCode::OK,
         Json(ApiResponse::ok(crate::routes::public_dto::audit(&event))),
@@ -661,27 +702,23 @@ pub async fn get_audit_event(
         .into_response())
 }
 
-pub async fn verify_audit_chain(
+pub(super) async fn verify_audit_chain(
     axum::Extension(auth): axum::Extension<TenantContext>,
     State(state): State<Arc<AppState>>,
     axum::Extension(authz): axum::Extension<AuthorizationContext>,
+    managed: Option<ContractRequest>,
     Json(body): Json<VerifyChainRequest>,
 ) -> Result<Response, ApiError> {
     authorize_governance(&state, &authz, ManagementPermission::AuditRead).await?;
     let (tenant_id, _) = context(&auth)?;
-    let verification = governance(&state)?
-        .audit_queries
-        .verify_chain(AuditChainScope {
+    let services = governance(&state)?;
+    let verification = GovernanceVisibility::new(managed.as_ref(), services, tenant_id)
+        .verify_audit(AuditChainScope {
             tenant_id,
             from: body.from,
             to: body.to,
         })
-        .await
-        .map_err(|_| {
-            ApiError::from(shared_kernel::error::AppError::Database(
-                "audit verification failed".to_string(),
-            ))
-        })?;
+        .await?;
     Ok((StatusCode::OK, Json(ApiResponse::ok(verification))).into_response())
 }
 

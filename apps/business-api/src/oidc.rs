@@ -71,6 +71,7 @@ struct TokenClaims {
     user_id: uuid::Uuid,
     roles: Vec<String>,
     permissions: Vec<ManagementPermission>,
+    expires_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 impl OidcValidator {
@@ -278,6 +279,7 @@ impl OidcValidator {
             permissions,
             AuthenticationType::Oidc,
         )
+        .map(|principal| principal.with_verified_expiration(claims.expires_at))
         .inspect_err(|error| tracing::debug!(?error, "OIDC claims failed principal construction"))
     }
 }
@@ -309,12 +311,17 @@ fn parse_claims(claims: &serde_json::Value) -> Option<TokenClaims> {
         .into_iter()
         .filter_map(|value| ManagementPermission::from_str(&value).ok())
         .collect();
+    let expires_at = object
+        .get("exp")
+        .and_then(serde_json::Value::as_i64)
+        .and_then(|seconds| chrono::DateTime::from_timestamp(seconds, 0));
     Some(TokenClaims {
         subject,
         tenant_id,
         user_id,
         roles,
         permissions,
+        expires_at,
     })
 }
 

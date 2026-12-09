@@ -83,7 +83,7 @@ impl AuditQuery for PostgresAuditStore {
                     .push_bind(cursor.stream_sequence);
             } else {
                 builder
-                    .push(" AND (occurred_at, id) < (")
+                    .push(" AND stream_sequence = 0 AND (occurred_at, id) < (")
                     .push_bind(cursor.occurred_at)
                     .push(", ")
                     .push_bind(cursor.id)
@@ -91,7 +91,7 @@ impl AuditQuery for PostgresAuditStore {
             }
         }
         builder
-            .push(" ORDER BY stream_sequence DESC, id DESC LIMIT ")
+            .push(" ORDER BY stream_sequence DESC, occurred_at DESC, id DESC LIMIT ")
             .push_bind(limit);
         let rows = builder
             .build_query_as::<AuditRow>()
@@ -130,6 +130,24 @@ impl AuditQuery for PostgresAuditStore {
         &self,
         scope: AuditChainScope,
     ) -> Result<AuditChainVerification, AuditError> {
+        self.verify_chain_snapshot(scope, None).await
+    }
+
+    async fn verify_visible_chain(
+        &self,
+        scope: AuditChainScope,
+        visible: &std::collections::HashSet<Uuid>,
+    ) -> Result<AuditChainVerification, AuditError> {
+        self.verify_chain_snapshot(scope, Some(visible)).await
+    }
+}
+
+impl PostgresAuditStore {
+    async fn verify_chain_snapshot(
+        &self,
+        scope: AuditChainScope,
+        visible: Option<&std::collections::HashSet<Uuid>>,
+    ) -> Result<AuditChainVerification, AuditError> {
         let rows = sqlx::query_as::<_, ChainRow>(
             "SELECT id, tenant_id, action, resource_type, resource_id, details, trace_id, occurred_at, recorded_at, stream_sequence, chain_version, operation_id, actor_type, actor_id, correlation_id, causation_id, reason, result, failure_code, before_hash, after_hash, changed_fields, schema_version, previous_hash, record_hash FROM audit_events WHERE tenant_id = $1 ORDER BY stream_sequence ASC, id ASC",
         )
@@ -137,6 +155,9 @@ impl AuditQuery for PostgresAuditStore {
         .fetch_all(&self.pool)
         .await
         .map_err(|_| AuditError::Persistence)?;
+        if visible.is_some_and(|visible| rows.iter().any(|row| !visible.contains(&row.id))) {
+            return Err(AuditError::ScopeDenied);
+        }
         let genesis = audit_chain_genesis(scope.tenant_id);
         let mut previous = genesis;
         let mut previous_sequence = None;
@@ -236,10 +257,12 @@ pub async fn append_postgres_in_transaction(
     .fetch_one(&mut *connection)
     .await
     .map_err(|_| AuditError::Persistence)?;
-    let event =
-        event
-            .clone()
-            .with_chain_metadata(sequence, chrono::Utc::now(), 1, Some(previous))?;
+    let event = event.clone().with_microsecond_chain_metadata(
+        sequence,
+        chrono::Utc::now(),
+        1,
+        Some(previous),
+    )?;
     sqlx::query("INSERT INTO audit_events (id, tenant_id, action, resource_type, resource_id, details, trace_id, created_at, occurred_at, recorded_at, stream_sequence, chain_version, operation_id, actor_type, actor_id, correlation_id, causation_id, reason, result, failure_code, before_hash, after_hash, changed_fields, schema_version, previous_hash, record_hash) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25)")
         .bind(event.id())
         .bind(event.tenant_id())

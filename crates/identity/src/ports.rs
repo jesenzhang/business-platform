@@ -313,6 +313,15 @@ pub struct MembershipRecord {
 /// explicit external-subject lookup used by bootstrap/onboarding flows.
 #[async_trait]
 pub trait IdentityQueryPort: Send + Sync {
+    /// Monotone versions for the principal and its membership in this tenant.
+    async fn authority_versions(
+        &self,
+        _tenant_id: Uuid,
+        _user_id: Uuid,
+    ) -> Result<(i64, i64), IdentityStoreError> {
+        Err(IdentityStoreError::Unavailable)
+    }
+
     /// Fetch one user together with its membership inside `tenant_id`.
     async fn get_tenant_user(
         &self,

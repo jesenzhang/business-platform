@@ -11,7 +11,7 @@ import { Text } from '@astryxdesign/core/Text'
 import { Link } from '@astryxdesign/core/Link'
 import { VStack } from '@astryxdesign/core/VStack'
 import {
-  Building2, CircleUser, FileText, HelpCircle, KeyRound, LayoutDashboard, Link2,
+  Building2, CircleUser, FileSignature, FileText, HelpCircle, KeyRound, LayoutDashboard, Link2,
   Menu, Moon, RefreshCw, ScrollText, ShieldAlert, Sun, Wrench,
 } from 'lucide-react'
 import { Drawer, DrawerHeader } from '@astryxdesign/core/Drawer'
@@ -28,6 +28,7 @@ import { useConsoleStore } from './store'
  */
 const navItems = [
   { to: '/', label: 'Overview', icon: LayoutDashboard },
+  { to: '/contracts', label: 'Contracts', icon: FileSignature },
   { to: '/documents', label: 'Documents', icon: FileText },
   { to: '/processing', label: 'Processing', icon: RefreshCw },
   { to: '/findings', label: 'Integrity', icon: ShieldAlert },

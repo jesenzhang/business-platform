@@ -45,6 +45,12 @@ sequence with a null previous hash (the documented genesis anchor), and
 PostgreSQL serializes concurrent appends with a tenant advisory transaction
 lock. SQLite uses `BEGIN IMMEDIATE` for its single-process authority.
 
+New PostgreSQL audit rows are sealed after normalizing both hashed timestamps
+to the UTC microsecond values stored by the adapter. The SQLite writer and
+all audit readers preserve their existing timestamp representation. Previously
+persisted hashes remain unchanged, and a failed historical verification stays
+visible for separate investigation.
+
 ## Queries and verification
 
 Audit lists use `(occurred_at DESC, id DESC)` keyset pagination and filters for

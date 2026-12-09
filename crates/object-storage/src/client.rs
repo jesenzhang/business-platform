@@ -51,6 +51,12 @@ pub trait ObjectStorageClient: Send + Sync {
 
     async fn delete(&self, key: &ObjectKey) -> Result<(), StorageError>;
 
+    /// Reclaim an expired Document reservation and any local temporary files
+    /// associated with that exact object identity.
+    async fn delete_uncommitted_upload(&self, key: &ObjectKey) -> Result<(), StorageError> {
+        self.delete(key).await
+    }
+
     async fn exists(&self, key: &ObjectKey) -> Result<bool, StorageError>;
 
     async fn presign(&self, key: &ObjectKey, expires_secs: u64) -> Result<String, StorageError>;
@@ -76,19 +82,7 @@ pub trait ObjectStorageClient: Send + Sync {
     }
 
     async fn get_object(&self, key: &ObjectKey) -> Result<Bytes, StorageError> {
-        let object = self.open_stream(key).await?;
-        let mut body = object.body;
-        let mut bytes = Vec::with_capacity(
-            usize::try_from(object.metadata.content_length).unwrap_or(MAX_SMALL_OBJECT_BYTES),
-        );
-        while let Some(chunk) = body.next().await {
-            let chunk = chunk?;
-            if bytes.len().saturating_add(chunk.len()) > MAX_SMALL_OBJECT_BYTES {
-                return Err(StorageError::TooLarge(MAX_SMALL_OBJECT_BYTES));
-            }
-            bytes.extend_from_slice(&chunk);
-        }
-        Ok(Bytes::from(bytes))
+        collect_small_object(self.open_stream(key).await?).await
     }
 
     async fn delete_object(&self, key: &ObjectKey) -> Result<(), StorageError> {
@@ -106,6 +100,50 @@ pub trait ObjectStorageClient: Send + Sync {
     ) -> Result<String, StorageError> {
         self.presign(key, expires_secs).await
     }
+}
+
+async fn collect_small_object(object: StoredObject) -> Result<Bytes, StorageError> {
+    let capacity = usize::try_from(object.metadata.content_length)
+        .ok()
+        .filter(|length| *length <= MAX_SMALL_OBJECT_BYTES)
+        .ok_or(StorageError::TooLarge(MAX_SMALL_OBJECT_BYTES))?;
+    let mut bytes = Vec::with_capacity(capacity);
+    let mut body = object.body;
+    while let Some(chunk) = body.next().await {
+        let chunk = chunk?;
+        if bytes.len().saturating_add(chunk.len()) > MAX_SMALL_OBJECT_BYTES {
+            return Err(StorageError::TooLarge(MAX_SMALL_OBJECT_BYTES));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(Bytes::from(bytes))
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn rejects_an_oversized_claim_before_polling_the_body() {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+    let was_polled = Arc::new(AtomicBool::new(false));
+    let marker = Arc::clone(&was_polled);
+    let body = Box::pin(stream::poll_fn(move |_| {
+        marker.store(true, Ordering::Relaxed);
+        std::task::Poll::Ready(None)
+    }));
+    let response = StoredObject {
+        body,
+        metadata: ObjectMetadata {
+            content_length: u64::MAX,
+            ..ObjectMetadata::default()
+        },
+    };
+    assert!(matches!(
+        collect_small_object(response).await,
+        Err(StorageError::TooLarge(MAX_SMALL_OBJECT_BYTES))
+    ));
+    assert!(!was_polled.load(Ordering::Relaxed));
 }
 
 fn is_not_found<E: std::fmt::Debug + std::fmt::Display + Send + Sync + 'static>(
@@ -147,7 +185,7 @@ impl S3Client {
 
 #[async_trait]
 impl ObjectStorageClient for S3Client {
-    #[instrument(skip(self, body), fields(bucket = %self.bucket))]
+    #[instrument(skip_all, fields(content_length = content_length))]
     async fn put_stream(
         &self,
         key: &ObjectKey,
@@ -156,7 +194,7 @@ impl ObjectStorageClient for S3Client {
         content_type: &str,
         metadata: &BTreeMap<String, String>,
     ) -> Result<(), StorageError> {
-        debug!(key = %key, content_length, "streaming upload to S3");
+        debug!(content_length, "streaming upload to S3");
         let body = body.map(|chunk| {
             chunk
                 .map(Frame::data)
@@ -421,11 +459,64 @@ impl ObjectStorageClient for LocalStorageClient {
 
     async fn delete(&self, key: &ObjectKey) -> Result<(), StorageError> {
         let path = self.object_path(key);
-        if let Ok(canonical) = tokio::fs::canonicalize(&path).await {
-            self.verify_under_root(&canonical)?;
-            tokio::fs::remove_file(canonical)
+        let canonical = match tokio::fs::canonicalize(path).await {
+            Ok(canonical) => canonical,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(StorageError::Io(error.to_string())),
+        };
+        self.verify_under_root(&canonical)?;
+        match tokio::fs::remove_file(canonical).await {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(StorageError::Io(error.to_string())),
+        }
+    }
+
+    async fn delete_uncommitted_upload(&self, key: &ObjectKey) -> Result<(), StorageError> {
+        let path = self.object_path(key);
+        let parent = path
+            .parent()
+            .filter(|_| path.file_name().is_some_and(|name| name == "source"))
+            .ok_or_else(|| {
+                StorageError::Config("managed upload cleanup requires a source object".to_owned())
+            })?;
+        let parent = match tokio::fs::canonicalize(parent).await {
+            Ok(parent) => parent,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(StorageError::Io(error.to_string())),
+        };
+        self.verify_under_root(&parent)?;
+        self.delete(key).await?;
+        let mut entries = tokio::fs::read_dir(parent)
+            .await
+            .map_err(|error| StorageError::Io(error.to_string()))?;
+        while let Some(entry) = entries
+            .next_entry()
+            .await
+            .map_err(|error| StorageError::Io(error.to_string()))?
+        {
+            let name = entry.file_name();
+            let upload = name
+                .to_str()
+                .and_then(|name| name.strip_prefix(".source."))
+                .and_then(|name| name.strip_suffix(".tmp"));
+            if upload
+                .and_then(|id| uuid::Uuid::parse_str(id).ok())
+                .is_none_or(|id| id.get_version_num() != 7)
+            {
+                continue;
+            }
+            let kind = entry
+                .file_type()
                 .await
                 .map_err(|error| StorageError::Io(error.to_string()))?;
+            if kind.is_file() {
+                match tokio::fs::remove_file(entry.path()).await {
+                    Ok(()) => (),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+                    Err(error) => return Err(StorageError::Io(error.to_string())),
+                }
+            }
         }
         Ok(())
     }

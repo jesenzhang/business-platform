@@ -1,0 +1,4 @@
+Title: Facility Inspection Agreement
+Amount: CNY 1200.50
+Effective On: 2027-01-05
+Expires On: 2027-06-30

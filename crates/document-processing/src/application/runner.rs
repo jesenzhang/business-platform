@@ -23,6 +23,12 @@ impl FixedPipelineRunner {
         max_content_bytes: usize,
         extractor: &E,
     ) -> Result<PipelineRunResult, ExtractionError> {
+        if job
+            .contract_media_type()
+            .is_some_and(|expected| expected.as_str() != content_type)
+        {
+            return Err(ExtractionError::SourceRevisionMismatch);
+        }
         let artifact = extract_text_artifact(
             content_type,
             job.document_content_revision(),
@@ -33,6 +39,7 @@ impl FixedPipelineRunner {
             .extract(ExtractionRequest {
                 tenant_id: job.tenant_id(),
                 job_id: job.id(),
+                profile: job.extraction_profile(),
                 content_revision: artifact.content_revision,
                 content_type: content_type.to_string(),
                 text: artifact.text.clone(),

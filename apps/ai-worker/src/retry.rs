@@ -78,6 +78,7 @@ mod tests {
         ExtractionRequest {
             tenant_id: Uuid::now_v7(),
             job_id: Uuid::now_v7(),
+            profile: document_processing::FieldExtractionProfile::DocumentGenericV1,
             content_revision: 1,
             content_type: "text/plain".to_string(),
             line_count: 1,

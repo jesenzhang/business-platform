@@ -1,13 +1,13 @@
 # 架构实施状态
 
 > 文档类型：Living Document
-> 最后更新：2026-09-23
-> 当前阶段：Enterprise AI SaaS Platform Baseline 已对齐；PLAN-0014 Reference Conformance / R2 Readiness Active；Contract 真实垂直切片仍是下一主要业务实现
-> 当前计划：PLAN-0014 Reference Conformance / R2 Readiness Active（review-first，2026-09-23→2026-10-23）；Contract Business Vertical Slice 仍是下一主要业务代码计划；PLAN-0006 Revision 1 Proposed / BLOCKED
+> 最后更新：2026-12-06
+> 当前基线（2026-12-04）：`origin/main` `00c0ab53f2d4439a67bc86d998de5f5541262124`，[主干 CI 47255857911](https://github.com/jesenzhang/business-platform/actions/runs/47255857911) 十项全部通过。[S0 事实基线与分支处置](../reports/2026-12-04-S0-MAINLINE-BASELINE.md)
+> 当前计划：PLAN-0017 Active，Gate-0、Gate-1 与 S2–S5 均 PASS，S6 为 Accepted Candidate，固定候选在 Draft PR #29。PLAN-0014 并行 Active / Review-first，R2 BLOCKED。PLAN-0006 Revision 1 Proposed / BLOCKED。
 > 集成方式：GitHub PR merge
 > Analytics/Visualization：Baseline 已建立，运行时尚未实现
 > SaaS Platform：2026-09-23 经 ADR-0025 Accepted，`SAAS_PLATFORM_ARCHITECTURE.md` 与 `SAAS_MODULE_STANDARD.md` 已晋升 Baseline；复用现有 BusinessModuleManifest/compiler 与 PLAN-0013 IAM，不激活新 runtime
-> Reference Alignment：PLAN-0014 已排期，先 IAM/Policy 与 Module Packaging，再 Durable/Audit、Document/Storage、Observability/Notification，最后至少两个模块完成 R2 pilot
+> Reference Alignment：PLAN-0014 保留固定分支审查证据，按当前主干逐项迁移 C0/C1；历史 PR #20 CI 仍有两项失败，R2 准入待实栈验证。
 > Execution/Sandbox Infrastructure：2026-09-24 新增 ADR-0026 + EXECUTION_SANDBOX_SERVICE_ARCHITECTURE.md + PLAN-0015（均 Proposed / NOT ACTIVE）；先确定共享基础设施边界，Business Platform 保留 Durable Job/业务权威，远程执行服务独立部署且不与 Jarvis 共享状态；当前不改变 PLAN-0014 与 Contract 垂直切片优先级。
 
 > 2026-08-03: PLAN-0001 and PLAN-0002 are Integrated and archived. PLAN-0002
@@ -431,11 +431,11 @@ Enterprise AI Workspace 现状：
 当前不再按“先补齐所有平台抽象”推进，而以真实业务垂直切片驱动：
 
 ~~~text
-P0  PLAN-0013 Identity / Authorization
+P0  PLAN-0013 Identity / Authorization（Integrated / Archived）
       PlatformUser / TenantMembership / Organization
       Role / Permission / RoleBinding / ResourceScope / Policy
        ↓
-P1  Contract Business Vertical Slice
+P1  PLAN-0017 Contract Business Vertical Slice
       List/Detail → Document Revision → AI Extract/Evidence
       → Review → Apply Candidate → Contract Version Update
        ↓
@@ -575,9 +575,11 @@ Integrated / Archived：独立审阅修订（C1 + M1-M5）完成后经 PR #17 �
 
 ### Contract Business Vertical Slice
 
-创建独立计划（前置 PLAN-0013 已 Integrated）。该切片必须成为 Identity/Authorization、Document
-Revision/Evidence、Business Application Contract 和 Business Console 的真实消费者，
-而不是继续新增 generic platform abstractions。
+[PLAN-0017](../plans/current/PLAN-0017-contract-business-vertical-slice.md) 已激活。切片复用已集成的 Identity/Authorization、Document Revision/Evidence、Business Application Contract 和 Business Console。
+
+### 依赖与前端基线
+
+PLAN-0016 已归档，控制台采用 Accepted ADR-0027 的 Astryx。PLAN-0018 已集成，SQLite 风险接受已关闭。归档等待[独立审查关闭项](../reports/2026-12-04-S0-MAINLINE-BASELINE.md#plan-0018-独立归档审查)。
 
 ### PLAN-0006 Revision 1
 

@@ -56,39 +56,31 @@ pub const IAM_PERMISSIONS: [(&str, &str); 10] = [
     ("policy.explain", "Explain authorization decisions"),
 ];
 
-/// Defined-but-reserved keys: catalogued now so bindings/UIs are
-/// consistent, with no consuming use case yet (an allow therefore performs
-/// no business operation). Lit up by later plans and the Stage-13 fixture.
-pub const RESERVED_PERMISSIONS: [(&str, &str); 7] = [
-    (
-        "document.read",
-        "Read documents (reserved: document context)",
-    ),
-    (
-        "document.review",
-        "Review documents (reserved: document context)",
-    ),
-    (
-        "contract.read",
-        "Read contracts (reserved: contract context)",
-    ),
-    (
-        "contract.create",
-        "Create contracts (reserved: contract context)",
-    ),
+/// Business-slice keys require explicit tenant grants and never seed system roles.
+pub const CONTRACT_PERMISSIONS: [(&str, &str); 7] = [
+    ("contract.read", "Read formal contracts and versions"),
+    ("contract.create", "Create draft contracts"),
     (
         "contract.update",
-        "Update contracts (reserved: contract context)",
+        "Update contract drafts and apply reviewed suggestions",
+    ),
+    ("contract.review", "Review managed contract sources"),
+    ("document.read", "Read managed document sources"),
+    (
+        "document.review",
+        "Record reviews of managed document sources",
     ),
     (
-        "contract.review",
-        "Review contracts (reserved: contract context)",
-    ),
-    (
-        "contract.archive",
-        "Archive contracts (reserved: contract context)",
+        "contract.sign",
+        "Record the signing of a sealed contract version",
     ),
 ];
+
+/// Keys reserved by architecture for future business use cases.
+pub const RESERVED_PERMISSIONS: [(&str, &str); 1] = [(
+    "contract.archive",
+    "Archive contracts (reserved: contract context)",
+)];
 
 /// Stable keys of the two immutable system roles (migration-seeded only).
 pub const SYSTEM_BOOTSTRAP_ADMIN_KEY: &str = "system.bootstrap-admin";
@@ -101,6 +93,11 @@ pub fn catalog() -> Vec<(&'static str, &'static str, bool)> {
         .iter()
         .map(|(key, description)| (*key, *description, false))
         .chain(IAM_PERMISSIONS.iter().map(|(key, d)| (*key, *d, false)))
+        .chain(
+            CONTRACT_PERMISSIONS
+                .iter()
+                .map(|(key, d)| (*key, *d, false)),
+        )
         .chain(RESERVED_PERMISSIONS.iter().map(|(key, d)| (*key, *d, true)))
         .collect()
 }
@@ -150,7 +147,7 @@ mod tests {
             assert!(!description.is_empty(), "{key} needs a description");
             assert!(seen.insert(key), "duplicate catalog key {key}");
         }
-        assert_eq!(seen.len(), 24);
+        assert_eq!(seen.len(), 25);
     }
 
     #[test]
@@ -167,9 +164,10 @@ mod tests {
             );
             assert_eq!(in_subset, expected, "{key} classification");
         }
-        // Governance and reserved keys are never management.
+        // Governance and business keys are never IAM management.
         for (key, _) in GOVERNANCE_PERMISSIONS
             .iter()
+            .chain(CONTRACT_PERMISSIONS.iter())
             .chain(RESERVED_PERMISSIONS.iter())
         {
             assert!(!is_iam_management_permission(key), "{key} misclassified");
@@ -177,11 +175,17 @@ mod tests {
     }
 
     #[test]
-    fn system_role_set_excludes_reserved() {
+    fn system_role_set_excludes_business_and_reserved_keys() {
         let granted = system_role_permissions();
         assert_eq!(granted.len(), 17);
         for (key, _, reserved) in catalog() {
-            assert_eq!(granted.contains(key), !reserved);
+            assert_eq!(
+                granted.contains(key),
+                !reserved
+                    && !CONTRACT_PERMISSIONS
+                        .iter()
+                        .any(|(business, _)| *business == key)
+            );
         }
     }
 }

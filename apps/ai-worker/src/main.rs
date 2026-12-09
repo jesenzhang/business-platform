@@ -24,8 +24,8 @@ use document_processing::ports::{
     ProcessingJobQuery, ProcessingRepositoryError,
 };
 use document_processing::{
-    DeterministicLocalExtractor, DocumentFieldExtractor, ExtractionError, ExtractionRequest,
-    ProcessingSource,
+    extract_text_artifact, DeterministicLocalExtractor, DocumentFieldExtractor, ExtractionError,
+    ExtractionRequest, ProcessingJob, ProcessingSource, TextArtifact,
 };
 use extractor::ModelBackedExtractor;
 use object_storage::{LocalStorageClient, ObjectKey, ObjectStorageClient, S3Client, StorageError};
@@ -375,32 +375,30 @@ async fn process_task(
             .input_artifact_id
             .as_deref()
             .ok_or(ExtractionError::SourceNotFound)?;
-        let bytes = source.read_artifact(artifact_key).await?;
         let detail = services
             .queries
             .detail(task.tenant_id, task.job_id)
             .await
             .map_err(|_| ExtractionError::Internal)?
             .ok_or(ExtractionError::SourceNotFound)?;
-        if bytes.len() > config.max_content_bytes {
-            return Err(ExtractionError::ContentTooLarge);
-        }
-        let text = std::str::from_utf8(&bytes)
-            .map_err(|_| ExtractionError::InvalidTextEncoding)?
-            .to_string();
+        let (content_type, artifact) = read_task_text(
+            source,
+            services.queries.as_ref(),
+            &detail.job,
+            artifact_key,
+            config.max_content_bytes,
+        )
+        .await?;
         let candidate = extractor
             .extract(ExtractionRequest {
                 tenant_id: task.tenant_id,
                 job_id: task.job_id,
-                content_revision: detail.job.document_content_revision(),
-                content_type: "text/plain".to_string(),
-                line_count: if text.is_empty() {
-                    0
-                } else {
-                    u32::try_from(text.lines().count()).unwrap_or(u32::MAX)
-                },
-                character_count: u64::try_from(text.chars().count()).unwrap_or(u64::MAX),
-                text,
+                profile: detail.job.extraction_profile(),
+                content_revision: artifact.content_revision,
+                content_type,
+                line_count: artifact.line_count,
+                character_count: artifact.character_count,
+                text: artifact.text,
             })
             .await?;
         heartbeat.ensure_alive()?;
@@ -473,6 +471,37 @@ async fn process_task(
             tracing::warn!(tenant_id = %task.tenant_id, task_id = %task.id, failure_code = error.code(), correlation_id = task.correlation_id.as_deref().unwrap_or("-"), "AI task failed without a provable lease; state transition skipped");
         }
     }
+}
+
+async fn read_task_text(
+    source: &StorageSource,
+    queries: &dyn ProcessingJobQuery,
+    job: &ProcessingJob,
+    task_artifact_key: &str,
+    max_bytes: usize,
+) -> Result<(String, TextArtifact), ExtractionError> {
+    if let Some(media_type) = job.contract_media_type() {
+        let checkpoint = queries
+            .contract_text_checkpoint(job.tenant_id(), job.id(), job.attempt_count())
+            .await
+            .map_err(|_| ExtractionError::Internal)?
+            .ok_or(ExtractionError::SourceNotFound)?;
+        if checkpoint.contract_artifact_key(job)? != task_artifact_key {
+            return Err(ExtractionError::SourceRevisionMismatch);
+        }
+        let bytes = source.read_artifact(task_artifact_key).await?;
+        let artifact = checkpoint.verified_contract_text(job, &bytes, max_bytes)?;
+        return Ok((media_type.as_str().to_owned(), artifact));
+    }
+    let content_type = "text/plain";
+    let bytes = source.read_artifact(task_artifact_key).await?;
+    let artifact = extract_text_artifact(
+        content_type,
+        job.document_content_revision(),
+        &bytes,
+        max_bytes,
+    )?;
+    Ok((content_type.to_owned(), artifact))
 }
 
 async fn shutdown_signal() -> anyhow::Result<()> {

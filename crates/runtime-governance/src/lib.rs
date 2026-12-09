@@ -68,14 +68,14 @@ where
     }
 }
 
-/// Run only the rules explicitly registered by the composition root. There is
-/// no background scheduler hidden in this function.
+/// Run the registered processing rules within their supported resource scope.
 pub async fn run_integrity_scan(
     registry: &IntegrityRuleRegistry,
     persistence: &dyn IntegrityPersistencePort,
     scope: IntegrityScanScope,
     created_by: Uuid,
 ) -> Result<ScanReport, GovernanceError> {
+    let scope = scope.normalized_for_processing()?;
     let now = Utc::now();
     let mut run = IntegrityScanRun {
         id: Uuid::now_v7(),

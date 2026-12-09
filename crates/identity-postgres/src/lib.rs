@@ -970,6 +970,19 @@ impl IdentityCommandPort for PostgresIdentityStore {
 
 #[async_trait]
 impl IdentityQueryPort for PostgresIdentityStore {
+    async fn authority_versions(
+        &self,
+        tenant_id: Uuid,
+        user_id: Uuid,
+    ) -> Result<(i64, i64), IdentityStoreError> {
+        sqlx::query_as("SELECT COALESCE((SELECT version FROM identity_user_authority WHERE user_id=$2),0), COALESCE((SELECT version FROM identity_membership_authority WHERE tenant_id=$1 AND user_id=$2),0)")
+        .bind(tenant_id)
+        .bind(user_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(map_sqlx_error)
+    }
+
     async fn get_tenant_user(
         &self,
         tenant_id: Uuid,

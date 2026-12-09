@@ -4,7 +4,7 @@
 
 ## 当前状态
 
-**v0.1 已发布**。发布基线为 PLAN-0012，annotated tag v0.1 指向 2383651。发布后主干已完成 rustls 安全补丁、MinIO 镜像源迁移和文档同步。
+**v0.1 预生产版本已发布**。发布基线为 PLAN-0012，annotated tag `v0.1` 指向 `2383651`。发布后的主干已集成 PLAN-0013 身份与授权、Astryx 控制台和 PLAN-0018 SQLx 迁移。2026-12-09 审计修复合入后，`origin/main` 为 `87a65ae`。[主干 CI](https://github.com/jesenzhang/business-platform/actions/runs/48254195599) · [事实基线](docs/reports/2026-12-04-S0-MAINLINE-BASELINE.md)
 
 已具备的主要运行能力：
 
@@ -13,16 +13,16 @@
 - Document Management：Document Revision、processing binding、Artifact/Evidence 基础、PostgreSQL 权威状态、S3/MinIO 对象存储。
 - Runtime Governance：Audit、Integrity Finding、Controlled Repair、Repair Ledger。
 - 外部访问：REST/OpenAPI、CLI、React Business Console、窄范围 read-only MCP adapter。
+- Identity / Organization / Policy：租户成员、组织与角色绑定、资源范围授权和管理 API（PLAN-0013）。控制台以 Astryx 为默认设计系统（ADR-0027）。
 - Business Application Foundation：package/contribution/compiler/dry-plan/architecture fitness 基础已集成。
 
 尚未完整实现的关键能力：
 
-- **用户、角色、组织与业务授权管理**：生产认证已完成，但 identity / organization 仍为骨架；当前只存在少量固定 Management Permission。
-- **真实业务模块**：Contract、Finance、Approval、Legal、Project 等大部分仍为骨架。
+- **业务切片**：Contract 首个完整闭环已通过候选验收，交付分支为 Draft PR #29。Finance、Approval、Legal、Project 未交付正式业务切片。
 - **Enterprise AI Workspace**：Workspace/Turn/AgentRun/Capability/Observation 尚未实现；现有 MCP adapter 不等于完整 Agent Runtime。
 - Analytics/Semantic Runtime、Knowledge/RAG、通用 Workflow、Generated App Sandbox 尚未实现。
 
-下一实施候选为 PLAN-0013 Identity and Authorization Foundation。先补齐最小企业用户/组织/角色/权限闭环，再以 Contract 真实业务垂直切片验证平台；PLAN-0006 Enterprise AI Workspace 已重写为 Revision 1，保持 Proposed，在 Identity + Contract 基础完成前不激活。
+[PLAN-0017 Contract Business Vertical Slice](docs/plans/current/PLAN-0017-contract-business-vertical-slice.md) 已激活。S2–S5 均通过独立复审和固定提交 CI，合同业务已接入 Astryx 控制台，S6 固定候选已通过组合实栈、性能、恢复、镜像扫描及独立验收。PLAN-0014 并行推进质量治理，R2 准入独立判定。PLAN-0006 Revision 1 等待合同切片集成。
 
 ## 权威文档
 
@@ -54,9 +54,9 @@ crates/
   audit*             Runtime Audit
   data-integrity     Integrity Finding
   data-repair        Controlled Repair
-  identity           身份/用户领域（待 PLAN-0013 实现）
-  organization       组织领域（待 PLAN-0013 最小实现）
-  contract/...       业务领域骨架，后续按真实垂直切片实现
+  identity           身份与用户领域
+  organization       组织与成员关系
+  contract           合同聚合、版本与应用用例
   object-storage     local/S3 对象存储适配
   business-api-client / public-api-contracts / agent-integration
 ~~~

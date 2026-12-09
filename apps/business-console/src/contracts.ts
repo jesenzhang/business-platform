@@ -17,6 +17,12 @@ export type ProcessingJob = {
   job_id: string
   document_id: string
   content_revision: number
+  revision_id?: string | null
+  contract_run?: {
+    run_no: number
+    review_decision: ReviewDecision | 'edited' | null
+    apply_eligible: boolean
+  }
   status: string
   current_step: string
   attempt_count: number
