@@ -1,6 +1,6 @@
 # ADR-0031 合同 Outbox 发布到 JetStream
 
-> 状态：Proposed。恢复证据已记录，待带 TLS 和主题权限的固定候选通过复审。
+> 状态：Accepted，2026-12-09。固定候选 `9ec4dd126c2bcbda3a7ebd12785c910fe38b1a97` 的恢复、TLS 与主题权限已通过独立复审。 [验收证据](../reports/2026-12-08-PLAN-0017-S6-ACCEPTANCE.md)
 > 关联：ADR-0022、ADR-0030、PLAN-0017 S6
 
 ## 决策

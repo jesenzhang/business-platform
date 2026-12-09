@@ -2,7 +2,7 @@
 
 > 文档 ID：PLAN-0017
 > 版本：0.2（S1 契约评审稿）
-> 状态：**Active，2026-12-04**。截至 2026-12-08，Gate-0、Gate-1 与 S2–S5 已通过。S6 的真实 Provider 和 Outbox 投递恢复已通过，镜像验收待关闭。 [S6 验收记录](../../reports/2026-12-08-PLAN-0017-S6-ACCEPTANCE.md)
+> 状态：**Active，2026-12-04**。2026-12-09，Gate-0 复验通过，S6 为 **Accepted Candidate**，候选 `9ec4dd126c2bcbda3a7ebd12785c910fe38b1a97`。 [S6 验收记录](../../reports/2026-12-08-PLAN-0017-S6-ACCEPTANCE.md)
 > 日期：2026-12-04
 > 责任模块：Contract Management（正式字段与版本所有者）；协同：Document Management、Document Intelligence（`document-processing`）、Policy/IAM、Audit、Business Console Frontend
 > 计划基线：`origin/main` @ `00c0ab53f2d4439a67bc86d998de5f5541262124`。[S0 独立复审](../../reports/2026-12-04-S0-MAINLINE-BASELINE.md)固定到 `7d10b5510f9093d9e24cb08a070da9ebeedd23a0`。初稿保留在 `73c5caa`。
@@ -42,10 +42,10 @@
 - 不实现 Approval / Finance / Legal / Business Assurance / Party 主数据的完整业务闭环；PartyId 只作为引用。
 - 不扩展抽取流水线：`ValidateSource → DetectType → ExtractText → ExtractFields → ValidateCandidate → AwaitReview` 固定管线不变；不引入通用 DAG、调度器、Workflow Designer、OCR 平台、Model Gateway。
 - 不在首轮处理 PDF / Office / 图片：现有 `crates/document-processing/src/domain/pipeline.rs` 仅接受 `text/plain`、`text/markdown`、`application/json`，并强制严格 UTF-8。
-- 不新增 Bounded Context、数据库、进程、部署单元、消息 Topic 或第三方组件。S3 可以按现有依赖方向增加仅服务 Contract 的 PostgreSQL/SQLite 适配器 crate。
+- 不新增 Bounded Context、数据库、进程或部署单元。合同 Outbox 的主题及 broker 接入由 [ADR-0031](../../adr/ADR-0031-contract-outbox-jetstream.md) 界定。S3 可以按现有依赖方向增加仅服务 Contract 的 PostgreSQL/SQLite 适配器 crate。
 - 可追加新端点的强类型客户端，保持 `apps/business-console/src/api.ts` / `src/contracts.ts` 中已发布接口语义，禁止引入页面级全局 CSS，不改变 Astryx/Tailwind 层级与主题单一状态来源（见 AGENTS.md §17、ADR-0027）。
 - 不把 Candidate Review accepted、ProcessingJob Completed 或 UI 提交成功表述为合同正式写入成功。
-- 不使用真实客户合同、密钥、生产 URL 或未脱敏样本；不声称本计划已验收或已激活。
+- 不使用真实客户合同、密钥、生产 URL 或未脱敏样本。
 
 ## 3. 目标 Bounded Context、数据所有者与统一语言
 
@@ -139,13 +139,13 @@ S1 的独立评审范围为实施契约。各实现阶段按 §11 记录合同�
 
 | 阶段 | 步骤 | 门禁 / 证据 | 状态 |
 |---|---|---|---|
-| Gate-0（P0） | 验证当前 `origin/main` 与安全审计 | [PR #25](https://github.com/jesenzhang/business-platform/pull/25) 已合入 `00c0ab53f2d4439a67bc86d998de5f5541262124`。固定 SHA 的 [主干 CI 47255857911](https://github.com/jesenzhang/business-platform/actions/runs/47255857911) 十项全部通过，当前本地严格审计亦通过。 | **PASS** |
+| Gate-0（P0） | 验证当前 `origin/main` 与安全审计 | [PR #25](https://github.com/jesenzhang/business-platform/pull/25) 完成激活时的修复。[PR #30](https://github.com/jesenzhang/business-platform/pull/30) 修复后续审计发现。最新主干 `87a65ae219eca91c53538bfdb7ecdbec10f68a70` 的严格审计和[十项 CI](https://github.com/jesenzhang/business-platform/actions/runs/48254195599) 通过。 | **PASS** |
 | Gate-1（S1） | 独立评审合同 v1 实施契约及 ADR-0030 | 两位 reviewer 复审 `20e0163148475c38b6cec4d2961766fdfe647113` 均通过，[评审记录](../../reviews/2026-12-04-plan0017-activation-review.md) | **PASS** |
 | 阶段 2 | Contract Domain + Application 用例与端口（不接 HTTP、不启 Worker） | 固定 `dc3ff44` 的 14 项合同测试、全仓门禁和[两项独立复审](../../reviews/2026-12-04-plan0017-s2-review.md)通过 | **PASS** |
 | 阶段 3 | 合同 PostgreSQL / SQLite 适配器、增量迁移与 PLAN-0013 授权；Outbox、幂等存储、版本并发 | `29cde5d` 的真实数据库契约、迁移、全仓门禁及[独立复审](../../reviews/2026-12-04-plan0017-s3-review.md)通过，[固定提交 CI](https://github.com/jesenzhang/business-platform/actions/runs/47520250733) 十项成功 | **PASS** |
 | 阶段 4 | 公开 Contract List/Detail、LinkDocumentRevision、ApplyCandidate、Sign；与 DM/DI 公开 API 和事件集成 | [两项独立复审](../../reviews/2026-12-07-plan0017-s4-checkpoint-review.md)通过。[固定提交 CI](https://github.com/jesenzhang/business-platform/actions/runs/47762491217) 十项成功，包含真实 PostgreSQL、MinIO 与 E2E。 | **PASS** |
 | 阶段 5（受门禁前端 WP） | 按 Astryx 基线完成合同列表、详情、文档关联、抽取审阅和字段应用 | 既有客户端和 DTO 语义兼容，无页面级全局 CSS，全部前端门禁 + Chromium 证据。合同 Apply、预览及 DI Review 已通过真实 API 验证。固定提交 `431ef0e` 获得两项独立复审通过，[CI 十项成功并保存真实 Chromium 截图](https://github.com/jesenzhang/business-platform/actions/runs/47954689055)。 | **PASS** |
-| 阶段 6（收口） | 脱敏样本 E2E、全部门禁、文档同步、独立验收评审、计划状态迁移 | 固定候选 CI、组合 E2E、Release 性能、进程恢复、真实 Provider smoke 和 JetStream Outbox 投递恢复通过。镜像验收待关闭。 [独立验收记录](../../reports/2026-12-08-PLAN-0017-S6-ACCEPTANCE.md) | **BLOCKED** |
+| 阶段 6（收口） | 脱敏样本 E2E、全部门禁、文档同步、独立验收评审、计划状态迁移 | 固定候选 CI、组合 E2E、Release 性能、进程恢复、真实 Provider smoke、JetStream TLS 权限与投递恢复、备份恢复及五个镜像扫描通过。固定候选十三项 CI 和独立复审通过。 [独立验收记录](../../reports/2026-12-08-PLAN-0017-S6-ACCEPTANCE.md) | **Accepted Candidate** |
 
 **依赖规则**：PLAN-0014 R2 准入不是本计划前置条件；PLAN-0006 必须继续 BLOCKED；Gate-0 与独立通过的 Gate-1 是阶段 2–6 的硬门禁；阶段 5 依赖阶段 4 的 Owner 契约发布。
 
@@ -165,11 +165,11 @@ S1 的独立评审范围为实施契约。各实现阶段按 §11 记录合同�
 - [x] Gate-0 当前主干 CI 全绿且有固定 SHA / run ID 证据，当前严格审计无未处理发现。
 - [x] 实施候选的 Rust 门禁与架构 Fitness 全绿（固定候选 CI）。
 - [x] 固定闭环六步 E2E 在 API/服务层通过；首轮脱敏纯文本/Markdown/JSON 样本与负例均有结果记录。
-- [ ] 五项验收（租户隔离、幂等、版本冲突、已签版本保护、审计追溯）有可复现测试与证据。
-- [ ] API/Event、OpenAPI、Schema、错误码、权限键、迁移清单与本文同步；需要 ADR 的变更已接受。
+- [x] 五项验收（租户隔离、幂等、版本冲突、已签版本保护、审计追溯）有可复现测试与证据。
+- [x] API/Event、OpenAPI、Schema、错误码、权限键、迁移清单与本文同步；需要 ADR 的变更已接受。
 - [x] 前端受门禁工作包完成且 Astryx 门禁与 Chromium 证据齐备；若阶段 5 为 `BLOCKED`，则不得宣称含 UI 的合同端到端闭环完成，并在 DoD 中记录 `BLOCKED` 项与 Owner 承诺。
 - [x] Gate-0 与 Gate-1 均通过，计划转为 Active。
-- [ ] S6 固定候选通过独立验收后标记 Accepted Candidate。
+- [x] S6 固定候选通过独立验收后标记 Accepted Candidate。
 
 ## 13. 风险与后续证据
 

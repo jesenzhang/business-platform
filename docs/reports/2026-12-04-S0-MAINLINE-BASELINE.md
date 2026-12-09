@@ -43,7 +43,7 @@
 
 PR #25 十项 CI 全部通过后，以匹配独立评审的 head SHA 合入。合入后的 `origin/main` 为 `00c0ab53f2d4439a67bc86d998de5f5541262124`。相对观测起点的唯一内容变化为 `Cargo.lock` 上的三个补丁版本，分支处置建议仍适用。[新主干 CI 47255857911](https://github.com/jesenzhang/business-platform/actions/runs/47255857911) 状态为 `completed / success`，十项全部通过，Gate-0 PASS。
 
-**2026-12-09 复核**。远端主干仍为 `00c0ab53f2d4439a67bc86d998de5f5541262124`，最近一次主干 CI 仍为上述十项成功。使用当前 RustSec 数据库严格扫描该提交的锁文件，发现 `serde_json 1.0.154` 命中 RUSTSEC-2026-0649、0650、0659，`serde`、`serde_core` 和 `serde_derive 1.0.229` 已撤回。候选分支已使用 `serde_json 1.0.157` 与三个 `1.0.230` 补丁版本，固定提交安全 CI 通过。主干当前依赖处置仍为 **BLOCKED**，关闭条件为将已验证的最小锁文件更新集成主干后重跑十项 CI。 [候选安全作业](https://github.com/jesenzhang/business-platform/actions/runs/48204984816/job/147966500922)
+**2026-12-09 复核**。远端主干仍为 `00c0ab53f2d4439a67bc86d998de5f5541262124`，最近一次主干 CI 仍为上述十项成功。使用当前 RustSec 数据库严格扫描该提交的锁文件，发现 `serde_json 1.0.154` 命中 RUSTSEC-2026-0649、0650、0659，`serde`、`serde_core` 和 `serde_derive 1.0.229` 已撤回。候选分支已使用 `serde_json 1.0.157` 与三个 `1.0.230` 补丁版本，固定提交安全 CI 通过。主干最小锁文件补丁通过独立复审和十项候选 CI，经用户授权从 [PR #30](https://github.com/jesenzhang/business-platform/pull/30) 合入为 `87a65ae219eca91c53538bfdb7ecdbec10f68a70`。合入后严格审计与[固定主干 CI 十项](https://github.com/jesenzhang/business-platform/actions/runs/48254195599)通过，Gate-0 恢复 **PASS**。 [候选安全作业](https://github.com/jesenzhang/business-platform/actions/runs/48204984816/job/147966500922)
 
 
 ## 分支与 PR 处置
