@@ -22,6 +22,14 @@ impl PostgresDocumentListQuery {
 #[async_trait]
 impl DocumentListQuery for PostgresDocumentListQuery {
     async fn execute(&self, request: DocumentListRequest) -> Result<DocumentListPage, QueryError> {
+        self.execute_scoped(request, &[]).await
+    }
+
+    async fn execute_scoped(
+        &self,
+        request: DocumentListRequest,
+        visible_managed: &[uuid::Uuid],
+    ) -> Result<DocumentListPage, QueryError> {
         let limit = request.limit.clamp(1, MAX_PAGE_SIZE);
         let status = request
             .filter
@@ -45,6 +53,7 @@ impl DocumentListQuery for PostgresDocumentListQuery {
                 AND ($4::timestamptz IS NULL OR created_at >= $4)
                 AND ($5::timestamptz IS NULL OR created_at < $5)
                 AND ($6::timestamptz IS NULL OR (created_at, id) < ($6, $7))
+                AND (managed_contract_id IS NULL OR id = ANY($9::uuid[]))
               ORDER BY created_at DESC, id DESC
               LIMIT $8",
         )
@@ -56,6 +65,7 @@ impl DocumentListQuery for PostgresDocumentListQuery {
         .bind(cursor_created_at)
         .bind(cursor_id)
         .bind(i64::from(limit) + 1)
+        .bind(visible_managed)
         .fetch_all(&self.pool)
         .await
         .map_err(map_query_error)?;
@@ -83,6 +93,15 @@ impl DocumentListQuery for PostgresDocumentListQuery {
         tenant_id: uuid::Uuid,
         filter: document::query::DocumentListFilter,
     ) -> Result<u64, QueryError> {
+        self.count_scoped(tenant_id, filter, &[]).await
+    }
+
+    async fn count_scoped(
+        &self,
+        tenant_id: uuid::Uuid,
+        filter: document::query::DocumentListFilter,
+        visible_managed: &[uuid::Uuid],
+    ) -> Result<u64, QueryError> {
         let count = sqlx::query_scalar::<_, i64>(
             r"SELECT COUNT(*)
               FROM documents
@@ -90,7 +109,8 @@ impl DocumentListQuery for PostgresDocumentListQuery {
                 AND ($2::text IS NULL OR status = $2)
                 AND ($3::text IS NULL OR original_filename ILIKE '%' || $3 || '%' ESCAPE '\')
                 AND ($4::timestamptz IS NULL OR created_at >= $4)
-                AND ($5::timestamptz IS NULL OR created_at < $5)",
+                AND ($5::timestamptz IS NULL OR created_at < $5)
+                AND (managed_contract_id IS NULL OR id = ANY($6::uuid[]))",
         )
         .bind(tenant_id)
         .bind(
@@ -106,6 +126,7 @@ impl DocumentListQuery for PostgresDocumentListQuery {
         )
         .bind(filter.created_after)
         .bind(filter.created_before)
+        .bind(visible_managed)
         .fetch_one(&self.pool)
         .await
         .map_err(map_query_error)?;

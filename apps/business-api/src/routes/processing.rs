@@ -6,7 +6,9 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use base64::Engine;
 use chrono::{DateTime, Utc};
-use document_processing::ports::FinalizeReviewCommand;
+use document::query::DocumentStatusView;
+use document_processing::contract_profile::ContractMediaType;
+use document_processing::ports::{FinalizeReviewCommand, ProcessingJobDetail, ProcessingReadScope};
 use document_processing::{
     ProcessingJob, ProcessingJobStatus, ProcessingRepositoryError, ReviewCandidateCommand,
     ReviewDecision,
@@ -18,6 +20,7 @@ use uuid::Uuid;
 
 use crate::api_error::ApiError;
 use crate::api_response::ApiResponse;
+use crate::routes::contracts::{managed_error, ContractRequest, ManagedAccess};
 use crate::routes::public_dto;
 use crate::state::AppState;
 
@@ -51,8 +54,17 @@ pub struct ProcessingJobResponse {
     pub cancel_requested: bool,
     pub candidate_available: bool,
     pub review_available: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub contract_run: Option<ContractRunResponse>,
     pub created_at: chrono::DateTime<Utc>,
     pub updated_at: chrono::DateTime<Utc>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ContractRunResponse {
+    pub run_no: i64,
+    pub review_decision: Option<ReviewDecision>,
+    pub apply_eligible: bool,
 }
 
 fn context(context: &TenantContext) -> Result<(Uuid, Uuid), ApiError> {
@@ -106,7 +118,7 @@ fn map_error(error: &ProcessingRepositoryError) -> ApiError {
     }
 }
 
-fn response(detail: &document_processing::ports::ProcessingJobDetail) -> ProcessingJobResponse {
+pub(super) fn response(detail: &ProcessingJobDetail) -> ProcessingJobResponse {
     ProcessingJobResponse {
         job_id: detail.job.id(),
         document_id: detail.job.document_id(),
@@ -123,9 +135,20 @@ fn response(detail: &document_processing::ports::ProcessingJobDetail) -> Process
         cancel_requested: detail.job.cancel_requested_at().is_some(),
         candidate_available: detail.candidate.is_some(),
         review_available: detail.review.is_some(),
+        contract_run: contract_run_response(detail),
         created_at: detail.job.created_at(),
         updated_at: detail.job.updated_at(),
     }
+}
+
+fn contract_run_response(detail: &ProcessingJobDetail) -> Option<ContractRunResponse> {
+    let job = &detail.job;
+    let run_no = job.contract_run_no()?;
+    Some(ContractRunResponse {
+        run_no,
+        review_decision: detail.review.as_ref().map(|review| review.decision),
+        apply_eligible: detail.accepted_contract_candidate().is_some(),
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -182,13 +205,21 @@ struct ProcessingPageResponse {
     next_cursor: Option<String>,
 }
 
-pub async fn list_jobs(
+pub(super) async fn list_jobs(
     axum::Extension(auth): axum::Extension<TenantContext>,
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Query(params): Query<ListProcessingParams>,
+    managed: Option<ContractRequest>,
 ) -> Result<Response, ApiError> {
     let (tenant_id, _) = context(&auth).map_err(|error| trace(error, &headers))?;
+    let scope = match managed {
+        Some(access) => access
+            .managed_scope()
+            .await
+            .map_err(|error| trace(error, &headers))?,
+        None => ProcessingReadScope::default(),
+    };
     let cursor = params
         .cursor
         .as_deref()
@@ -197,12 +228,15 @@ pub async fn list_jobs(
         .map_err(|error| trace(error, &headers))?;
     let page = processing_services(&state)?
         .queries
-        .list(document_processing::ports::ProcessingJobListRequest {
-            tenant_id,
-            document_id: None,
-            cursor,
-            limit: params.limit.clamp(1, 100),
-        })
+        .list_scoped(
+            document_processing::ports::ProcessingJobListRequest {
+                tenant_id,
+                document_id: None,
+                cursor,
+                limit: params.limit.clamp(1, 100),
+            },
+            &scope,
+        )
         .await
         .map_err(|error| trace(map_error(&error), &headers))?;
     let response = ProcessingPageResponse {
@@ -212,13 +246,20 @@ pub async fn list_jobs(
     Ok((StatusCode::OK, Json(ApiResponse::ok(response))).into_response())
 }
 
-pub async fn list_for_document(
+pub(super) async fn list_for_document(
     axum::Extension(auth): axum::Extension<TenantContext>,
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path(document_id): Path<Uuid>,
+    managed: Option<ContractRequest>,
 ) -> Result<Response, ApiError> {
     let (tenant_id, _) = context(&auth).map_err(|error| trace(error, &headers))?;
+    if let Some(access) = managed.as_ref() {
+        access
+            .managed_target(tenant_id, document_id, ManagedAccess::Read)
+            .await
+            .map_err(|error| trace(error, &headers))?;
+    }
     let jobs = processing_services(&state)?
         .queries
         .list_for_document(tenant_id, document_id)
@@ -227,14 +268,23 @@ pub async fn list_for_document(
     let response: Vec<ProcessingJobResponse> = jobs.iter().map(response).collect();
     Ok((StatusCode::OK, Json(ApiResponse::ok(response))).into_response())
 }
-pub async fn create_for_document(
+pub(super) async fn create_for_document(
     axum::Extension(auth): axum::Extension<TenantContext>,
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path(document_id): Path<Uuid>,
+    managed: Option<ContractRequest>,
     Json(body): Json<CreateProcessingJobRequest>,
 ) -> Result<Response, ApiError> {
     let (tenant_id, user_id) = context(&auth).map_err(|error| trace(error, &headers))?;
+    let managed_target = if let Some(access) = managed.as_ref() {
+        access
+            .managed_target(tenant_id, document_id, ManagedAccess::Write)
+            .await
+            .map_err(|error| trace(error, &headers))?
+    } else {
+        None
+    };
     let key = headers
         .get("idempotency-key")
         .and_then(|value| value.to_str().ok())
@@ -268,7 +318,7 @@ pub async fn create_for_document(
         ));
     }
     let services = processing_services(&state)?;
-    let job = ProcessingJob::queue_for_revision(
+    let mut job = ProcessingJob::queue_for_revision(
         tenant_id,
         document_id,
         document.revision_id,
@@ -292,6 +342,11 @@ pub async fn create_for_document(
             .and_then(|value| value.to_str().ok())
             .map_or_else(|| Uuid::now_v7().to_string(), str::to_string),
     ));
+    if let Some((access, target)) = managed.as_ref().zip(managed_target) {
+        bind_managed_profile(access, target, &mut job)
+            .await
+            .map_err(|error| trace(error, &headers))?;
+    }
     let stored = services
         .execution
         .create_job(&job)
@@ -312,11 +367,42 @@ pub async fn create_for_document(
     Ok((status, Json(ApiResponse::ok(response(&detail)))).into_response())
 }
 
-pub async fn get_job(
+async fn bind_managed_profile(
+    access: &ContractRequest,
+    target: contract::application::Target,
+    job: &mut ProcessingJob,
+) -> Result<(), ApiError> {
+    let document_id = job.document_id();
+    let revision_id = job
+        .document_revision_id()
+        .ok_or_else(|| ApiError::validation("missing managed source revision"))?;
+    let proof = access
+        .services
+        .authority
+        .managed_revision(target, document_id, revision_id)
+        .await
+        .map_err(|error| managed_error(error, document_id))?;
+    if !proof.is_current
+        || proof.status != DocumentStatusView::Active
+        || proof.revision_no != job.document_content_revision()
+    {
+        return Err(managed_error(
+            contract::domain::ContractError::ContentRevisionMismatch.into(),
+            document_id,
+        ));
+    }
+    let media_type = ContractMediaType::try_from(proof.mime.as_str())
+        .map_err(|_| ApiError::validation("unsupported managed source type"))?;
+    job.bind_contract_profile(media_type)
+        .map_err(|_| ApiError::validation("invalid managed source"))
+}
+
+pub(super) async fn get_job(
     axum::Extension(auth): axum::Extension<TenantContext>,
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path(job_id): Path<Uuid>,
+    managed: Option<ContractRequest>,
 ) -> Result<Response, ApiError> {
     let (tenant_id, _) = context(&auth).map_err(|error| trace(error, &headers))?;
     let services = processing_services(&state)?;
@@ -326,17 +412,28 @@ pub async fn get_job(
         .await
         .map_err(|error| trace(map_error(&error), &headers))?
         .ok_or_else(|| trace(ApiError::not_found("processing_job", job_id), &headers))?;
+    require_document_scope(managed.as_ref(), &detail.job, ManagedAccess::Read, &headers).await?;
     Ok((StatusCode::OK, Json(ApiResponse::ok(response(&detail)))).into_response())
 }
 
-pub async fn cancel_job(
+pub(super) async fn cancel_job(
     axum::Extension(auth): axum::Extension<TenantContext>,
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path(job_id): Path<Uuid>,
+    managed: Option<ContractRequest>,
 ) -> Result<Response, ApiError> {
     let (tenant_id, user_id) = context(&auth).map_err(|error| trace(error, &headers))?;
     let services = processing_services(&state)?;
+    check_job_scope(
+        managed.as_ref(),
+        services,
+        tenant_id,
+        job_id,
+        ManagedAccess::Write,
+        &headers,
+    )
+    .await?;
     let job = services
         .execution
         .cancel_processing(tenant_id, job_id, user_id, Utc::now())
@@ -351,14 +448,24 @@ pub async fn cancel_job(
     Ok((StatusCode::OK, Json(ApiResponse::ok(response(&detail)))).into_response())
 }
 
-pub async fn get_candidate(
+pub(super) async fn get_candidate(
     axum::Extension(auth): axum::Extension<TenantContext>,
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path(job_id): Path<Uuid>,
+    managed: Option<ContractRequest>,
 ) -> Result<Response, ApiError> {
     let (tenant_id, _) = context(&auth).map_err(|error| trace(error, &headers))?;
     let services = processing_services(&state)?;
+    check_job_scope(
+        managed.as_ref(),
+        services,
+        tenant_id,
+        job_id,
+        ManagedAccess::Read,
+        &headers,
+    )
+    .await?;
     let candidate = services
         .candidate_queries
         .get_candidate(tenant_id, job_id)
@@ -372,11 +479,12 @@ pub async fn get_candidate(
         .into_response())
 }
 
-pub async fn review_candidate(
+pub(super) async fn review_candidate(
     axum::Extension(auth): axum::Extension<TenantContext>,
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path(job_id): Path<Uuid>,
+    managed: Option<ContractRequest>,
     Json(body): Json<ReviewRequest>,
 ) -> Result<Response, ApiError> {
     let (tenant_id, reviewer_id) = context(&auth).map_err(|error| trace(error, &headers))?;
@@ -404,6 +512,13 @@ pub async fn review_candidate(
         .await
         .map_err(|error| trace(map_error(&error), &headers))?
         .ok_or_else(|| trace(ApiError::not_found("processing_job", job_id), &headers))?;
+    require_document_scope(
+        managed.as_ref(),
+        &detail.job,
+        ManagedAccess::Review,
+        &headers,
+    )
+    .await?;
     let candidate = detail
         .candidate
         .as_ref()
@@ -454,4 +569,45 @@ pub async fn review_candidate(
         })),
     )
         .into_response())
+}
+
+async fn require_document_scope(
+    managed: Option<&ContractRequest>,
+    job: &ProcessingJob,
+    operation: ManagedAccess,
+    headers: &HeaderMap,
+) -> Result<(), ApiError> {
+    if let Some(access) = managed {
+        let target = access
+            .managed_target(job.tenant_id(), job.document_id(), operation)
+            .await
+            .map_err(|error| trace(error, headers))?;
+        if job.contract_run_no().is_some() && target.is_none() {
+            return Err(trace(
+                ApiError::not_found("processing_job", job.id()),
+                headers,
+            ));
+        }
+    }
+    Ok(())
+}
+
+async fn check_job_scope(
+    managed: Option<&ContractRequest>,
+    services: &crate::state::ProcessingServices,
+    tenant_id: Uuid,
+    job_id: Uuid,
+    operation: ManagedAccess,
+    headers: &HeaderMap,
+) -> Result<(), ApiError> {
+    if managed.is_none() {
+        return Ok(());
+    }
+    let detail = services
+        .queries
+        .detail(tenant_id, job_id)
+        .await
+        .map_err(|error| trace(map_error(&error), headers))?
+        .ok_or_else(|| trace(ApiError::not_found("processing_job", job_id), headers))?;
+    require_document_scope(managed, &detail.job, operation, headers).await
 }

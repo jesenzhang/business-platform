@@ -12,9 +12,9 @@ export class ApiError extends Error {
 
 export type RequestOptions = RequestInit & { token?: string }
 
-export async function apiFetch<T>(path: string, options: RequestOptions = {}): Promise<T> {
+async function apiRequest(path: string, options: RequestOptions): Promise<Response> {
   const { token = defaultToken, headers, ...init } = options
-  const response = await fetch(`${baseUrl}${path}`, {
+  return fetch(`${baseUrl}${path}`, {
     ...init,
     headers: {
       Authorization: `Bearer ${token}`,
@@ -23,6 +23,10 @@ export async function apiFetch<T>(path: string, options: RequestOptions = {}): P
       ...headers,
     },
   })
+}
+
+export async function apiFetch<T>(path: string, options: RequestOptions = {}): Promise<T> {
+  const response = await apiRequest(path, options)
   const body = await response.json().catch(() => null) as ApiEnvelope<T> | { code?: string; message?: string } | null
   if (!response.ok) {
     const errorBody = body as { code?: string; message?: string } | null
@@ -31,6 +35,15 @@ export async function apiFetch<T>(path: string, options: RequestOptions = {}): P
   const envelope = body as ApiEnvelope<T>
   if (envelope && 'success' in envelope && envelope.success === false) throw new ApiError(response.status, 'business_error', envelope.message ?? 'Business API request failed')
   return envelope && 'data' in envelope && envelope.data !== undefined ? envelope.data : body as T
+}
+
+export async function apiText(path: string, signal?: AbortSignal): Promise<string> {
+  const response = await apiRequest(path, { headers: { Accept: 'text/plain' }, cache: 'no-store', signal })
+  if (!response.ok) {
+    const body = await response.json().catch(() => null) as { code?: string; message?: string } | null
+    throw new ApiError(response.status, body?.code ?? 'upstream_error', body?.message ?? 'Business API request failed')
+  }
+  return response.text()
 }
 
 export const getOverview = () => apiFetch<OperationsOverview>('/api/v1/operations/overview')

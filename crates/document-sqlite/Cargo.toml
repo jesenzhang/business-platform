@@ -11,6 +11,7 @@ migration_catalog = "document-sqlite"
 
 [dependencies]
 audit = { workspace = true }
+audit-sqlite = { workspace = true }
 document = { workspace = true }
 sqlx = { workspace = true }
 async-trait = { workspace = true }

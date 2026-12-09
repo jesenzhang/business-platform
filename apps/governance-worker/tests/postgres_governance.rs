@@ -1,7 +1,10 @@
 #![allow(clippy::expect_used, clippy::too_many_lines)]
 
 use chrono::Utc;
-use data_integrity::FindingStatus;
+use data_integrity::{
+    FindingStatus, IntegrityError, IntegrityQueryPort, IntegrityScanScope,
+    ProcessingIntegrityQuery, PROCESSING_JOB_RESOURCE,
+};
 use data_repair::{
     RepairCommand, RepairPersistencePort, RepairRun, RepairRunStatus, RepairStep, RepairStepStatus,
     RepairTarget,
@@ -62,17 +65,59 @@ async fn postgres_scan_and_requeue_repair_are_durable() {
     let governance = Arc::new(PostgresGovernanceStore::new(pool.clone()));
     let scanner = GovernanceWorker::new(Arc::clone(&governance), Arc::clone(&governance))
         .expect("register integrity rules");
+    let unsupported = IntegrityScanScope {
+        tenant_id: Some(tenant_id),
+        resource_type: Some("document".to_string()),
+        resource_id: Some(document_id.to_string()),
+    };
+    assert!(matches!(
+        scanner
+            .run_explicit_scan(unsupported.clone(), actor_id)
+            .await,
+        Err(runtime_governance::GovernanceError::Integrity(
+            IntegrityError::InvalidFinding
+        ))
+    ));
+    assert!(matches!(
+        governance.snapshots(&unsupported).await,
+        Err(IntegrityError::InvalidFinding)
+    ));
+    assert!(governance
+        .list_scan_runs(Some(tenant_id), 10)
+        .await
+        .expect("scan runs")
+        .is_empty());
+    assert_eq!(
+        governance
+            .count_unresolved(tenant_id)
+            .await
+            .expect("findings count"),
+        0
+    );
+
     let report = scanner
         .run_explicit_scan(
-            data_integrity::IntegrityScanScope {
+            IntegrityScanScope {
                 tenant_id: Some(tenant_id),
-                resource_type: Some("processing_job".to_string()),
+                resource_type: Some(PROCESSING_JOB_RESOURCE.to_string()),
                 resource_id: Some(job_id.to_string()),
             },
             actor_id,
         )
         .await
         .expect("integrity scan");
+    assert_eq!(
+        report.run.scope.resource_type.as_deref(),
+        Some(PROCESSING_JOB_RESOURCE)
+    );
+    assert_eq!(
+        report
+            .run
+            .scope
+            .processing_job_id()
+            .expect("processing scope"),
+        Some(job_id)
+    );
     assert!(report
         .findings
         .iter()

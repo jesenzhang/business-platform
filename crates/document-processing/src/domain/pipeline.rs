@@ -4,7 +4,14 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use super::error::ExtractionError;
-use super::{CandidateEvidence, CandidatePayload, ExtractionCandidate};
+use super::{CandidateEvidence, CandidatePayload, ExtractionCandidate, ProcessingJob};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FieldExtractionProfile {
+    #[default]
+    DocumentGenericV1,
+    ContractFieldsV1,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TextArtifact {
@@ -59,6 +66,7 @@ pub fn extract_text_artifact(
 pub struct ExtractionRequest {
     pub tenant_id: Uuid,
     pub job_id: Uuid,
+    pub profile: FieldExtractionProfile,
     pub content_revision: i64,
     pub content_type: String,
     pub text: String,
@@ -83,6 +91,22 @@ impl DocumentFieldExtractor for DeterministicLocalExtractor {
         &self,
         request: ExtractionRequest,
     ) -> Result<ExtractionCandidate, ExtractionError> {
+        if request.profile == FieldExtractionProfile::ContractFieldsV1 {
+            let (payload, evidence) =
+                super::contract_profile::deterministic_contract_fields(&request)?;
+            return ExtractionCandidate::new(
+                request.tenant_id,
+                request.job_id,
+                request.content_revision,
+                payload,
+                evidence,
+                "deterministic-local".to_owned(),
+                "none".to_owned(),
+                super::contract_profile::CONTRACT_FIELDS_V1.to_owned(),
+                request.line_count,
+                chrono::Utc::now(),
+            );
+        }
         let title = request
             .text
             .lines()
@@ -151,6 +175,56 @@ pub struct TextCheckpoint {
     pub text_artifact_reference: String,
 }
 
+impl TextCheckpoint {
+    pub fn contract_artifact_key<'a>(
+        &'a self,
+        job: &ProcessingJob,
+    ) -> Result<&'a str, ExtractionError> {
+        let expected = format!(
+            "tenants/{}/processing-jobs/{}/artifacts/text/{}.txt",
+            job.tenant_id(),
+            job.id(),
+            self.content_hash,
+        );
+        if self.content_hash.len() != 64
+            || !self
+                .content_hash
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit())
+            || self.content_revision != job.document_content_revision()
+            || self.text_artifact_reference != expected
+        {
+            return Err(ExtractionError::SourceRevisionMismatch);
+        }
+        Ok(&self.text_artifact_reference)
+    }
+
+    pub fn verified_contract_text(
+        &self,
+        job: &ProcessingJob,
+        bytes: &[u8],
+        max_content_bytes: usize,
+    ) -> Result<TextArtifact, ExtractionError> {
+        let media_type = job
+            .contract_media_type()
+            .ok_or(ExtractionError::SourceRevisionMismatch)?;
+        let text = extract_text_artifact(
+            media_type.as_str(),
+            job.document_content_revision(),
+            bytes,
+            max_content_bytes,
+        )?;
+        if text.content_hash != self.content_hash
+            || text.line_count != self.line_count
+            || text.byte_count != self.byte_count
+            || text.character_count != self.character_count
+        {
+            return Err(ExtractionError::SourceRevisionMismatch);
+        }
+        Ok(text)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -161,6 +235,7 @@ mod tests {
             .extract(ExtractionRequest {
                 tenant_id: Uuid::now_v7(),
                 job_id: Uuid::now_v7(),
+                profile: FieldExtractionProfile::DocumentGenericV1,
                 content_revision: 1,
                 content_type: "text/plain".to_string(),
                 text: "Title\nsecond".to_string(),

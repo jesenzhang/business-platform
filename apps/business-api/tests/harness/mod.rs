@@ -143,7 +143,15 @@ pub struct TestApp {
     pub router: axum::Router,
     pub tenant: Uuid,
     _jwks: JwksServer,
-    _temp: TempDir,
+    temp: TempDir,
+}
+
+impl TestApp {
+    pub fn sqlite_worker_paths(&self) -> (String, std::path::PathBuf) {
+        let path = self.temp.path().join("api.db");
+        let database = format!("sqlite://{}", path.to_string_lossy().replace('\\', "/"));
+        (database, self.temp.path().join("storage"))
+    }
 }
 
 /// Minimal unique scratch directory (removed on drop best effort).
@@ -256,13 +264,39 @@ pub async fn sqlite_app(bootstrap_admin_subject: Option<&str>) -> TestApp {
         router,
         tenant,
         _jwks: jwks,
-        _temp: temp,
+        temp,
     }
 }
 
 /// `PostgreSQL` E2E target: same composition against `DATABASE_URL`,
 /// applying the embedded migration catalog at startup (production path).
 pub async fn postgres_app(bootstrap_admin_subject: Option<&str>) -> TestApp {
+    postgres_with_storage(bootstrap_admin_subject, None).await
+}
+
+pub async fn postgres_minio_app(bootstrap_admin_subject: Option<&str>) -> TestApp {
+    postgres_with_storage(
+        bootstrap_admin_subject,
+        Some(StorageConfig {
+            backend: StorageBackend::S3,
+            endpoint: minio_setting("MINIO_ENDPOINT", "http://127.0.0.1:9000"),
+            access_key: minio_setting("MINIO_ACCESS_KEY", "minioadmin"),
+            secret_key: minio_setting("MINIO_SECRET_KEY", "minioadmin"),
+            bucket: minio_setting("MINIO_BUCKET", "contract-test-bucket"),
+            ..StorageConfig::default()
+        }),
+    )
+    .await
+}
+
+pub fn minio_setting(name: &str, fallback: &str) -> String {
+    std::env::var(name).unwrap_or_else(|_| fallback.to_owned())
+}
+
+async fn postgres_with_storage(
+    bootstrap_admin_subject: Option<&str>,
+    storage_config: Option<StorageConfig>,
+) -> TestApp {
     let url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
     let storage = TempDir::new("pg-storage");
     let jwks = JwksServer::spawn().await;
@@ -277,11 +311,11 @@ pub async fn postgres_app(bootstrap_admin_subject: Option<&str>) -> TestApp {
             acquire_timeout_secs: 10,
         },
     );
-    config.storage = StorageConfig {
+    config.storage = storage_config.unwrap_or_else(|| StorageConfig {
         backend: StorageBackend::Local,
         local_path: storage.path().to_string_lossy().replace('\\', "/"),
         ..StorageConfig::default()
-    };
+    });
     config.auth.jwks_url = Some(jwks.jwks_url.clone());
     if let Some(subject) = bootstrap_admin_subject {
         with_bootstrap(&mut config, tenant, subject);
@@ -291,7 +325,7 @@ pub async fn postgres_app(bootstrap_admin_subject: Option<&str>) -> TestApp {
         router,
         tenant,
         _jwks: jwks,
-        _temp: storage,
+        temp: storage,
     }
 }
 

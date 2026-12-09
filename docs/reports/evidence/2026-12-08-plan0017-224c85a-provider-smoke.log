@@ -1,0 +1,7 @@
+Candidate: 224c85a1fe2947fed6a226cbc32cfa90e140b5b7
+Model: qwen3_vl
+Command: cargo test --locked -p ai-worker real_provider_smoke_extracts_verified_contract -- --ignored
+
+running 1 test
+test extractor::tests::real_provider_smoke_extracts_verified_contract ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 8.62s

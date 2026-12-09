@@ -145,6 +145,20 @@ jobs:
       - run: npm ci
       - run: npx playwright install --with-deps chromium
       - run: npm run test:e2e
+      - uses: dtolnay/rust-toolchain@1.94.1
+      - uses: Swatinem/rust-cache@v2
+      - name: Build the live contract browser runtime
+        working-directory: .
+        run: cargo build -p migration -p business-api -p business-worker
+      - name: Contract browser writes against the real API and worker
+        working-directory: .
+        run: node scripts/test-contract-console.mjs
+      - name: Preserve contract Chromium evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: contract-chromium-evidence
+          path: apps/business-console/test-results/contracts
 
   external-access-contracts:
     name: CLI and MCP contracts
@@ -229,6 +243,24 @@ jobs:
           docker run --network host --rm --entrypoint /usr/bin/sh openebs/minio:RELEASE.2024-12-18T13-15-44Z -c "mc alias set local http://127.0.0.1:9000 minioadmin minioadmin && mc mb --ignore-existing local/contract-test-bucket && mc anonymous set none local/contract-test-bucket"
       - name: Apply migrations
         run: cargo run -p migration -- --backend postgres up
+      - name: Recover Contract Outbox through real PostgreSQL and JetStream
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          archive=nats-server-v2.14.10-linux-amd64.tar.gz
+          curl --fail --silent --show-error --location --retry 3 \
+            "https://github.com/nats-io/nats-server/releases/download/v2.14.10/$archive" -o "$work/$archive"
+          printf '%s  %s\n' 464f118a8aecf293e405514c1ab2c197a5d9209e58e36a5d05ad9577e5ee9b99 "$work/$archive" | sha256sum --check
+          tar -xzf "$work/$archive" -C "$work"
+          "$work/nats-server-v2.14.10-linux-amd64/nats-server" -js -a 127.0.0.1 -p 4229 -sd "$work/jetstream" >"$work/nats.log" 2>&1 &
+          broker=$!
+          trap 'kill "$broker" 2>/dev/null || true; wait "$broker" 2>/dev/null || true' EXIT
+          timeout 15 bash -c 'until (echo > /dev/tcp/127.0.0.1/4229) 2>/dev/null; do sleep 0.25; done'
+          PGPASSWORD=postgres createdb -h localhost -U postgres bp_contract_outbox
+          CONTRACT_OUTBOX_TEST_DATABASE_URL=postgres://postgres:postgres@localhost:5432/bp_contract_outbox \
+          CONTRACT_OUTBOX_TEST_NATS_URL=nats://127.0.0.1:4229 \
+          CONTRACT_OUTBOX_TEST_STORAGE="$work/objects" \
+            cargo test --locked -p business-worker --test contract_outbox -- --include-ignored --nocapture
       - name: Run real infrastructure and E2E tests
         run: |
           cargo test -p document-sqlite --all-features
@@ -248,6 +280,12 @@ jobs:
           cargo test -p policy-postgres --test perf_authorize --all-features -- --include-ignored --nocapture --test-threads=1
           cargo test -p runtime-migration --all-features
           cargo test -p audit --all-features
+          cargo test -p audit-postgres --test timestamp_round_trip --all-features -- --include-ignored
+          cargo test -p business-api --test contract_persistence --all-features -- --include-ignored --test-threads=1
+          cargo test -p business-api --test contract_policy --all-features -- --include-ignored --test-threads=1
+          cargo test -p business-api --lib --all-features authority_snapshot_real_postgres -- --include-ignored --test-threads=1
+          cargo test -p business-api --test contract_processing --all-features -- --include-ignored --test-threads=1
+          cargo test -p business-api --test contract_http --all-features postgres_http -- --include-ignored --test-threads=1
           cargo test -p data-integrity --all-features
           cargo test -p data-repair --all-features
           cargo test -p runtime-governance --all-features
@@ -264,6 +302,10 @@ jobs:
           cargo test -p business-api --test e2e_admin_bootstrap_postgres --all-features -- --include-ignored --test-threads=1
           cargo test -p ai-worker --all-features
           cargo test -p business-worker --all-features
+          cargo build -p business-worker -p ai-worker -p business-cli -p agent-adapter --all-features
+          PLAN0017_TEST_BUSINESS_WORKER_BIN="$PWD/target/debug/business-worker" PLAN0017_TEST_BUSINESS_CLI_BIN="$PWD/target/debug/business-cli" PLAN0017_TEST_AGENT_ADAPTER_BIN="$PWD/target/debug/agent-adapter" cargo test -p business-api --test contract_http --all-features real_inline_worker_review_apply_and_sign -- --include-ignored --test-threads=1
+          PGPASSWORD=postgres createdb -h localhost -U postgres bp_contract_combined
+          DATABASE_URL=postgres://postgres:postgres@localhost:5432/bp_contract_combined PLAN0017_TEST_BUSINESS_WORKER_BIN="$PWD/target/debug/business-worker" PLAN0017_TEST_AI_WORKER_BIN="$PWD/target/debug/ai-worker" PLAN0017_TEST_BUSINESS_CLI_BIN="$PWD/target/debug/business-cli" PLAN0017_TEST_AGENT_ADAPTER_BIN="$PWD/target/debug/agent-adapter" cargo test -p business-api --test contract_http --all-features real_postgres_minio_separate_workers_review_apply_and_sign -- --include-ignored --test-threads=1
           cargo test -p business-worker --test postgres_minio_processing --all-features -- --include-ignored --test-threads=1
           bash scripts/test-postgres-minio-multiprocess.sh
       - name: Backup/restore drill selftest (path guards, cleanup ownership)

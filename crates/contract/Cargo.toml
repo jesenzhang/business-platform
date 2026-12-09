@@ -4,12 +4,26 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 
+[package.metadata.architecture]
+bounded_context = "contract-management"
+layer = "domain-and-application"
+data_owner = "contract-management"
+
 [dependencies]
 shared-kernel = { workspace = true }
 serde = { workspace = true }
 chrono = { workspace = true }
 uuid = { workspace = true }
 async-trait = { workspace = true }
+thiserror = { workspace = true }
+sha2 = { workspace = true }
+serde_json = { workspace = true }
+hex = { workspace = true }
+getrandom = "0.4"
+subtle = "2"
+
+[dev-dependencies]
+tokio = { workspace = true }
 
 [lints]
 workspace = true

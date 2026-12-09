@@ -437,6 +437,7 @@ async fn postgres_processing_revision_one_uow_is_atomic_and_replayable() {
         .extract(ExtractionRequest {
             tenant_id: tenant,
             job_id: job.id(),
+            profile: document_processing::FieldExtractionProfile::DocumentGenericV1,
             content_revision: 1,
             content_type: "text/plain".to_string(),
             text: "UoW title\nbody".to_string(),

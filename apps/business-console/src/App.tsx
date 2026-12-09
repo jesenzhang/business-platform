@@ -11,6 +11,8 @@ import { AppShell } from './components'
  * disappears while a route chunk loads.
  */
 const DashboardPage = lazy(() => import('./dashboard-page').then((module) => ({ default: module.DashboardPage })))
+const ContractsPage = lazy(() => import('./contract-pages').then((module) => ({ default: module.ContractsPage })))
+const ContractDetailPage = lazy(() => import('./contract-pages').then((module) => ({ default: module.ContractDetailPage })))
 const DocumentsPage = lazy(() => import('./pages').then((module) => ({ default: module.DocumentsPage })))
 const DocumentDetailPage = lazy(() => import('./pages').then((module) => ({ default: module.DocumentDetailPage })))
 const ProcessingPage = lazy(() => import('./pages').then((module) => ({ default: module.ProcessingPage })))
@@ -33,6 +35,8 @@ export default function App() {
   return <Routes>
     <Route element={<AppShell />}>
       <Route index element={<DashboardPage />} />
+      <Route path="contracts" element={<ContractsPage />} />
+      <Route path="contracts/:contractId" element={<ContractDetailPage />} />
       <Route path="documents" element={<DocumentsPage />} />
       <Route path="documents/:documentId" element={<DocumentDetailPage />} />
       <Route path="processing" element={<ProcessingPage />} />

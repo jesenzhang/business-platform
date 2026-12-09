@@ -80,11 +80,11 @@ impl AuditQuery for SqliteAuditStore {
         if let Some(cursor) = query.cursor {
             if cursor.stream_sequence > 0 {
                 builder
-                    .push(" AND stream_sequence < ")
+                    .push(" AND COALESCE(stream_sequence, 0) < ")
                     .push_bind(cursor.stream_sequence);
             } else {
                 builder
-                    .push(" AND (occurred_at, id) < (")
+                    .push(" AND COALESCE(stream_sequence, 0) = 0 AND (occurred_at, id) < (")
                     .push_bind(cursor.occurred_at.to_rfc3339())
                     .push(", ")
                     .push_bind(cursor.id.to_string())
@@ -92,7 +92,7 @@ impl AuditQuery for SqliteAuditStore {
             }
         }
         builder
-            .push(" ORDER BY stream_sequence DESC, id DESC LIMIT ")
+            .push(" ORDER BY COALESCE(stream_sequence, 0) DESC, occurred_at DESC, id DESC LIMIT ")
             .push_bind(limit);
         let rows = builder
             .build_query_as::<AuditRow>()
@@ -131,6 +131,24 @@ impl AuditQuery for SqliteAuditStore {
         &self,
         scope: AuditChainScope,
     ) -> Result<AuditChainVerification, AuditError> {
+        self.verify_chain_snapshot(scope, None).await
+    }
+
+    async fn verify_visible_chain(
+        &self,
+        scope: AuditChainScope,
+        visible: &std::collections::HashSet<Uuid>,
+    ) -> Result<AuditChainVerification, AuditError> {
+        self.verify_chain_snapshot(scope, Some(visible)).await
+    }
+}
+
+impl SqliteAuditStore {
+    async fn verify_chain_snapshot(
+        &self,
+        scope: AuditChainScope,
+        visible: Option<&std::collections::HashSet<Uuid>>,
+    ) -> Result<AuditChainVerification, AuditError> {
         let rows = sqlx::query_as::<_, AuditRow>(
             "SELECT id, tenant_id, action, resource_type, resource_id, details, trace_id, occurred_at, recorded_at, stream_sequence, chain_version, operation_id, actor_type, actor_id, correlation_id, causation_id, reason, result, failure_code, before_hash, after_hash, changed_fields, schema_version, previous_hash, record_hash FROM audit_events WHERE tenant_id = ?1 ORDER BY stream_sequence ASC, id ASC",
         )
@@ -138,6 +156,12 @@ impl AuditQuery for SqliteAuditStore {
         .fetch_all(&self.pool)
         .await
         .map_err(|_| AuditError::Persistence)?;
+        if visible.is_some_and(|visible| {
+            rows.iter()
+                .any(|row| Uuid::parse_str(&row.id).map_or(true, |id| !visible.contains(&id)))
+        }) {
+            return Err(AuditError::ScopeDenied);
+        }
         let genesis = audit_chain_genesis(scope.tenant_id);
         let mut previous = genesis;
         let mut previous_sequence = None;
@@ -306,7 +330,17 @@ struct AuditRow {
 }
 
 impl AuditRow {
-    fn into_event(self) -> Result<AuditEvent, AuditError> {
+    fn normalize_legacy_chain(&mut self) {
+        if self.chain_version.is_none() && self.stream_sequence.is_none() {
+            self.chain_version = Some(0);
+            self.stream_sequence = Some(0);
+            self.previous_hash = None;
+            self.record_hash = None;
+        }
+    }
+
+    fn into_event(mut self) -> Result<AuditEvent, AuditError> {
+        self.normalize_legacy_chain();
         let id = Uuid::parse_str(&self.id).map_err(|_| AuditError::Persistence)?;
         let tenant_id = Uuid::parse_str(&self.tenant_id).map_err(|_| AuditError::Persistence)?;
         let chain_version = self.chain_version.ok_or(AuditError::Persistence)?;

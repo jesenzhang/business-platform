@@ -127,9 +127,24 @@ impl ReliableOutbox {
     }
 
     pub async fn claim_batch(&self, batch_size: i64) -> Result<Vec<OutboxRecord>, OutboxError> {
+        self.claim_matching(batch_size, None).await
+    }
+
+    pub async fn claim_contract_events(
+        &self,
+        batch_size: i64,
+    ) -> Result<Vec<OutboxRecord>, OutboxError> {
+        self.claim_matching(batch_size, Some("contract")).await
+    }
+
+    async fn claim_matching(
+        &self,
+        batch_size: i64,
+        aggregate_type: Option<&str>,
+    ) -> Result<Vec<OutboxRecord>, OutboxError> {
         let lease_secs = i64::try_from(self.lease_duration.as_secs()).unwrap_or(i64::MAX);
         let mut tx = self.pool.begin().await.map_err(OutboxError::Database)?;
-        reconcile_exhausted_in_tx(&mut tx)
+        reconcile_exhausted_in_tx(&mut tx, aggregate_type)
             .await
             .map_err(OutboxError::Database)?;
         let records = sqlx::query_as::<_, OutboxRecord>(
@@ -140,6 +155,7 @@ impl ReliableOutbox {
                 WHERE status IN ('pending', 'retry_scheduled')
                   AND available_at <= NOW()
                   AND attempt_count < max_attempts
+                  AND ($4::text IS NULL OR aggregate_type = $4)
                 ORDER BY available_at, event_id
                 LIMIT $1
                 FOR UPDATE SKIP LOCKED
@@ -164,6 +180,7 @@ impl ReliableOutbox {
         .bind(batch_size)
         .bind(&self.worker_id)
         .bind(lease_secs)
+        .bind(aggregate_type)
         .fetch_all(&mut *tx)
         .await
         .map_err(OutboxError::Database)?;
@@ -248,6 +265,17 @@ impl ReliableOutbox {
     }
 
     pub async fn recover_expired_leases(&self) -> Result<u64, OutboxError> {
+        self.recover_matching_leases(None).await
+    }
+
+    pub async fn recover_contract_leases(&self) -> Result<u64, OutboxError> {
+        self.recover_matching_leases(Some("contract")).await
+    }
+
+    async fn recover_matching_leases(
+        &self,
+        aggregate_type: Option<&str>,
+    ) -> Result<u64, OutboxError> {
         let result: PgQueryResult = sqlx::query(
             r"
             UPDATE outbox_events
@@ -265,8 +293,10 @@ impl ReliableOutbox {
                 END,
                 last_error = COALESCE(last_error, 'lease expired and was recovered')
             WHERE status = 'processing' AND lease_until < NOW()
+              AND ($1::text IS NULL OR aggregate_type = $1)
             ",
         )
+        .bind(aggregate_type)
         .execute(&self.pool)
         .await
         .map_err(OutboxError::Database)?;
@@ -277,7 +307,7 @@ impl ReliableOutbox {
     /// stable failed state. Repeated calls only update eligible rows once.
     pub async fn reconcile_exhausted_events(&self) -> Result<u64, OutboxError> {
         let mut tx = self.pool.begin().await.map_err(OutboxError::Database)?;
-        let affected = reconcile_exhausted_in_tx(&mut tx)
+        let affected = reconcile_exhausted_in_tx(&mut tx, None)
             .await
             .map_err(OutboxError::Database)?;
         tx.commit().await.map_err(OutboxError::Database)?;
@@ -285,7 +315,10 @@ impl ReliableOutbox {
     }
 }
 
-async fn reconcile_exhausted_in_tx(tx: &mut Transaction<'_, Postgres>) -> Result<u64, sqlx::Error> {
+async fn reconcile_exhausted_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    aggregate_type: Option<&str>,
+) -> Result<u64, sqlx::Error> {
     let result = sqlx::query(
         r"
         UPDATE outbox_events
@@ -297,8 +330,10 @@ async fn reconcile_exhausted_in_tx(tx: &mut Transaction<'_, Postgres>) -> Result
             last_error = COALESCE(last_error, 'maximum attempts reached')
         WHERE status IN ('pending', 'retry_scheduled')
           AND attempt_count >= max_attempts
+          AND ($1::text IS NULL OR aggregate_type = $1)
         ",
     )
+    .bind(aggregate_type)
     .execute(&mut **tx)
     .await?;
     Ok(result.rows_affected())

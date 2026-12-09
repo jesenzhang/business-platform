@@ -44,6 +44,48 @@ pub struct IntegrityScanScope {
     pub resource_id: Option<String>,
 }
 
+pub const PROCESSING_JOB_RESOURCE: &str = "processing_job";
+
+impl IntegrityScanScope {
+    /// Resolve a scope for the processing rules before recording the run.
+    pub fn normalized_for_processing(mut self) -> Result<Self, IntegrityError> {
+        let job_id = self.processing_job_id()?;
+        if let Some(job_id) = job_id {
+            self.resource_type = Some(PROCESSING_JOB_RESOURCE.to_string());
+            self.resource_id = Some(job_id.to_string());
+        }
+        Ok(self)
+    }
+
+    /// Read the validated scope at an adapter boundary.
+    pub fn processing_job_id(&self) -> Result<Option<Uuid>, IntegrityError> {
+        if self
+            .resource_type
+            .as_deref()
+            .is_some_and(|kind| kind != PROCESSING_JOB_RESOURCE)
+        {
+            return Err(IntegrityError::InvalidFinding);
+        }
+        self.historical_processing_job_id()
+    }
+
+    /// Historical processing scans used the ID predicate independently of the type label.
+    pub fn historical_processing_job_id(&self) -> Result<Option<Uuid>, IntegrityError> {
+        if self.tenant_id.is_some_and(|tenant| tenant.is_nil()) {
+            return Err(IntegrityError::InvalidFinding);
+        }
+        self.resource_id
+            .as_deref()
+            .map(|id| {
+                Uuid::parse_str(id)
+                    .ok()
+                    .filter(|id| !id.is_nil())
+                    .ok_or(IntegrityError::InvalidFinding)
+            })
+            .transpose()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DetectedIntegrityIssue {
     pub tenant_id: Uuid,
@@ -489,10 +531,27 @@ pub trait IntegrityQueryPort: Send + Sync {
         limit: u16,
     ) -> Result<Vec<IntegrityScanRun>, IntegrityError>;
 
+    async fn scan_window(
+        &self,
+        tenant_id: Option<Uuid>,
+        before: Option<Uuid>,
+        limit: u16,
+    ) -> Result<Vec<IntegrityScanRun>, IntegrityError>;
+
     async fn list_findings(
         &self,
         tenant_id: Uuid,
         status: Option<FindingStatus>,
+        limit: u16,
+    ) -> Result<Vec<IntegrityFinding>, IntegrityError>;
+
+    /// Internal keyset window for composite resource authorization.
+    async fn finding_window(
+        &self,
+        tenant_id: Uuid,
+        status: Option<FindingStatus>,
+        unresolved_only: bool,
+        before: Option<(DateTime<Utc>, Uuid)>,
         limit: u16,
     ) -> Result<Vec<IntegrityFinding>, IntegrityError>;
 }
@@ -869,6 +928,31 @@ pub fn processing_rules<Q: ProcessingIntegrityQuery + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn processing_scope_reconstructs_historical_targets_and_normalizes_new_requests(
+    ) -> Result<(), IntegrityError> {
+        let job = Uuid::from_u128(2);
+        let mut scope = IntegrityScanScope {
+            tenant_id: Some(Uuid::from_u128(1)),
+            resource_type: Some("document".to_string()),
+            resource_id: Some(job.simple().to_string()),
+        };
+        assert!(matches!(
+            scope.processing_job_id(),
+            Err(IntegrityError::InvalidFinding)
+        ));
+        assert_eq!(scope.historical_processing_job_id()?, Some(job));
+        scope.resource_type = None;
+        let scope = scope.normalized_for_processing()?;
+        assert_eq!(
+            scope.resource_type.as_deref(),
+            Some(PROCESSING_JOB_RESOURCE)
+        );
+        assert_eq!(scope.resource_id, Some(job.to_string()));
+        assert_eq!(scope.processing_job_id()?, Some(job));
+        Ok(())
+    }
 
     fn descriptor() -> IntegrityRuleDescriptor {
         IntegrityRuleDescriptor {

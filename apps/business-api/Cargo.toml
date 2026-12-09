@@ -9,10 +9,13 @@ name = "business-api"
 path = "src/main.rs"
 
 [dependencies]
+contract = { workspace = true }
+contract-persistence = { workspace = true }
 tokio = { workspace = true }
 axum = { workspace = true }
 tower = { workspace = true }
 tower-http = { workspace = true }
+http-body-util = "0.1"
 serde = { workspace = true }
 serde_json = { workspace = true }
 sqlx = { workspace = true }
@@ -27,6 +30,7 @@ futures-util = { workspace = true }
 sha2 = { workspace = true }
 hex = { workspace = true }
 tokio-util = { workspace = true }
+tempfile = "3"
 jsonwebtoken = { workspace = true }
 reqwest = { workspace = true }
 metrics = { workspace = true }
@@ -69,7 +73,6 @@ organization = { workspace = true, features = ["testing"] }
 policy = { workspace = true, features = ["testing"] }
 identity-authorization-contracts = { workspace = true }
 tower = { version = "0.5", features = ["util"] }
-http-body-util = "0.1"
 async-trait = { workspace = true }
 bytes = { workspace = true }
 futures-util = { workspace = true }

@@ -3,7 +3,8 @@ use chrono::{DateTime, Duration, Utc};
 use uuid::Uuid;
 
 use crate::domain::{
-    CandidateReview, ExtractionCandidate, ProcessingJob, ProcessingStepKind, ProcessingStepStatus,
+    CandidateReview, ExtractionCandidate, ProcessingJob, ProcessingJobStatus, ProcessingStepKind,
+    ProcessingStepStatus, ReviewDecision, TextCheckpoint,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -39,6 +40,52 @@ pub struct ProcessingJobDetail {
     pub review: Option<CandidateReview>,
 }
 
+impl ProcessingJobDetail {
+    /// Return the successful unpatched contract review for this exact run.
+    /// The caller still verifies latest-run identity, authorization and evidence.
+    #[must_use]
+    pub fn accepted_contract_candidate(&self) -> Option<(&ExtractionCandidate, &CandidateReview)> {
+        let candidate = self.candidate.as_ref()?;
+        let review = self.review.as_ref()?;
+        let job = &self.job;
+        (job.contract_run_no().is_some()
+            && job.status() == ProcessingJobStatus::Succeeded
+            && job.document_revision_id().is_some()
+            && candidate.prompt_version == crate::contract_profile::CONTRACT_FIELDS_V1
+            && candidate.tenant_id() == job.tenant_id()
+            && candidate.job_id() == job.id()
+            && candidate.content_revision() == job.document_content_revision()
+            && candidate.document_revision_id() == job.document_revision_id()
+            && review.decision == ReviewDecision::Accepted
+            && review.patch.is_none()
+            && review.validate(candidate).is_ok())
+        .then_some((candidate, review))
+    }
+
+    /// Managed candidates inherit their immutable revision from the job row.
+    pub fn bind_contract_candidate_source(mut self) -> Result<Self, ProcessingRepositoryError> {
+        if self.job.contract_run_no().is_none() {
+            return Ok(self);
+        }
+        let revision_id = self
+            .job
+            .document_revision_id()
+            .ok_or(ProcessingRepositoryError::Failed)?;
+        if let Some(candidate) = &mut self.candidate {
+            if candidate.tenant_id() != self.job.tenant_id()
+                || candidate.job_id() != self.job.id()
+                || candidate.content_revision() != self.job.document_content_revision()
+            {
+                return Err(ProcessingRepositoryError::Failed);
+            }
+            candidate
+                .bind_document_revision(revision_id)
+                .map_err(|_| ProcessingRepositoryError::Failed)?;
+        }
+        Ok(self)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProcessingJobCursor {
     pub created_at: DateTime<Utc>,
@@ -57,6 +104,12 @@ pub struct ProcessingJobListRequest {
 pub struct ProcessingJobPage {
     pub items: Vec<ProcessingJobDetail>,
     pub next_cursor: Option<ProcessingJobCursor>,
+}
+
+#[derive(Debug, Default)]
+pub struct ProcessingReadScope {
+    pub protected_documents: Vec<Uuid>,
+    pub visible_managed_documents: Vec<Uuid>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -241,10 +294,31 @@ pub trait ProcessingJobClaimPort: Send + Sync {
 
 #[async_trait]
 pub trait ProcessingJobQuery: Send + Sync {
+    /// Internal read of the fenced managed job's authoritative text checkpoint.
+    async fn contract_text_checkpoint(
+        &self,
+        _tenant_id: Uuid,
+        _job_id: Uuid,
+        _attempt: i32,
+    ) -> Result<Option<TextCheckpoint>, ProcessingRepositoryError> {
+        Err(ProcessingRepositoryError::Unavailable)
+    }
+
     async fn status_counts(
         &self,
         tenant_id: Uuid,
     ) -> Result<ProcessingJobStatusCounts, ProcessingRepositoryError>;
+
+    async fn status_counts_scoped(
+        &self,
+        tenant_id: Uuid,
+        scope: &ProcessingReadScope,
+    ) -> Result<ProcessingJobStatusCounts, ProcessingRepositoryError> {
+        if !scope.protected_documents.is_empty() || !scope.visible_managed_documents.is_empty() {
+            return Err(ProcessingRepositoryError::Unavailable);
+        }
+        self.status_counts(tenant_id).await
+    }
 
     async fn detail(
         &self,
@@ -256,6 +330,17 @@ pub trait ProcessingJobQuery: Send + Sync {
         &self,
         request: ProcessingJobListRequest,
     ) -> Result<ProcessingJobPage, ProcessingRepositoryError>;
+
+    async fn list_scoped(
+        &self,
+        request: ProcessingJobListRequest,
+        scope: &ProcessingReadScope,
+    ) -> Result<ProcessingJobPage, ProcessingRepositoryError> {
+        if !scope.protected_documents.is_empty() || !scope.visible_managed_documents.is_empty() {
+            return Err(ProcessingRepositoryError::Unavailable);
+        }
+        self.list(request).await
+    }
 
     async fn list_for_document(
         &self,
@@ -380,6 +465,17 @@ pub trait ProcessingStepQuery: Send + Sync {
         tenant_id: Uuid,
         job_id: Uuid,
     ) -> Result<Vec<StoredStep>, ProcessingRepositoryError>;
+}
+
+/// The single newest managed extraction run for a specific immutable source.
+#[async_trait]
+pub trait ContractRunQuery: Send + Sync {
+    async fn latest_contract_run(
+        &self,
+        tenant_id: Uuid,
+        document_id: Uuid,
+        document_revision_id: Uuid,
+    ) -> Result<Option<ProcessingJobDetail>, ProcessingRepositoryError>;
 }
 
 /// Business-level transaction boundary for worker and review transitions.

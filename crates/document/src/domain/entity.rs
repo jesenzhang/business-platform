@@ -155,6 +155,8 @@ pub struct DocumentMetadata {
     created_at: DateTime<Utc>,
     /// Last modification timestamp.
     updated_at: DateTime<Utc>,
+    /// Immutable resource reference assigned when this document is uploaded for a contract.
+    managed_contract_id: Option<Uuid>,
 }
 
 /// Validated state supplied by an Infrastructure Adapter when rebuilding an
@@ -393,6 +395,7 @@ impl DocumentMetadata {
             created_by: state.created_by,
             created_at: state.created_at,
             updated_at: state.updated_at,
+            managed_contract_id: None,
         })
     }
 
@@ -525,7 +528,25 @@ impl DocumentMetadata {
             created_by,
             created_at,
             updated_at: created_at,
+            managed_contract_id: None,
         })
+    }
+
+    #[must_use]
+    pub const fn managed_contract_id(&self) -> Option<Uuid> {
+        self.managed_contract_id
+    }
+
+    /// Set at managed creation and when rehydrating a previously protected document.
+    pub fn bind_managed_contract(&mut self, contract_id: Uuid) -> Result<(), DocumentDomainError> {
+        if contract_id.is_nil()
+            || self.managed_contract_id.is_some()
+            || self.deletion_state != DocumentDeletionState::Present
+        {
+            return Err(DocumentDomainError::InvalidManagementReference);
+        }
+        self.managed_contract_id = Some(contract_id);
+        Ok(())
     }
 
     /// Archive an active document.
@@ -559,6 +580,9 @@ impl DocumentMetadata {
     /// Move a document to the recoverable trash state without changing its
     /// content revision or current revision identity.
     pub fn trash(&mut self) -> Result<(), DocumentDomainError> {
+        if self.managed_contract_id.is_some() {
+            return Err(DocumentDomainError::DeletionReferenced);
+        }
         if self.deletion_state != DocumentDeletionState::Present {
             return Err(DocumentDomainError::InvalidStatusTransition {
                 operation: "trash",
@@ -598,6 +622,9 @@ impl DocumentMetadata {
         has_business_reference: bool,
         has_active_hold: bool,
     ) -> Result<(), DocumentDomainError> {
+        if self.managed_contract_id.is_some() {
+            return Err(DocumentDomainError::PurgeReferenced);
+        }
         if self.deletion_state != DocumentDeletionState::Trashed {
             return Err(DocumentDomainError::InvalidStatusTransition {
                 operation: "request_purge",

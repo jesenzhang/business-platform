@@ -1,6 +1,7 @@
 # PLAN-0014: Reference Conformance and R2 Module Readiness
 
 > Status: Active / Review-first  
+> 2026-12-04 主干核查：R2 BLOCKED。按 [成果迁移与分支处置矩阵](../../reports/2026-12-04-PLAN-0014-MIGRATION-MATRIX.md) 逐项迁移可复现的安全与正确性成果。PR #20 保留为分支证据，主干和 PLAN-0017 各自验证实施门禁。
 > Revision: 0  
 > Date: 2026-09-23  
 > Target close: 2026-10-23  

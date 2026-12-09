@@ -24,12 +24,12 @@ plans/
 
 ## 当前计划与顺序
 
-1. [PLAN-0014 Reference Conformance and R2 Module Readiness](current/PLAN-0014-reference-conformance-and-r2-module-readiness.md)：**Active / Review-first，2026-09-23 → 2026-10-23**。横向执行现有成熟模块的参考对齐、差距审阅、失败/安全测试与 R2 pilot；只直接修复 C0/C1，不以参考对齐制造大范围重构。
-2. [PLAN-0017 Contract Business Vertical Slice](current/PLAN-0017-contract-business-vertical-slice.md)：**已创建 / Proposed / 独立评审 PASS WITH COMMENTS，NOT ACTIVE，2026-11-19**。当前下一项主要业务代码计划（前置 PLAN-0013 已 Integrated）。闭环固定为 Contract List/Detail → Document Revision → Extraction/Evidence → Human Review → Apply Candidate → Contract Version Update；与 PLAN-0014 的 review/test 并行编制与评审，R2 准入不是前置条件；**主干 CI 全绿是进入实现的硬门禁**。前端候选重评估见 [2026-11-19 PR #19 笔记](../reviews/2026-11-19-pr19-contract-frontend-recheck.md)。
+1. [PLAN-0017 Contract Business Vertical Slice](current/PLAN-0017-contract-business-vertical-slice.md) **Active，2026-12-04**。S2–S5 通过独立复审及固定提交 CI，S6 验收 BLOCKED。闭环为 Contract List/Detail → Document Revision → Extraction/Evidence → Human Review → Apply Candidate → Contract Version Update。前置 PLAN-0013 已集成。与 PLAN-0014 并行推进。
+2. [PLAN-0014 Reference Conformance and R2 Module Readiness](current/PLAN-0014-reference-conformance-and-r2-module-readiness.md)：**Active / Review-first / R2 BLOCKED**。按固定主干逐项甄别和验证安全与正确性成果。PR #20 保留作历史证据。[S0 分支处置](../reports/2026-12-04-S0-MAINLINE-BASELINE.md#分支与-pr-处置)
 3. [PLAN-0006 Enterprise AI Workspace Foundation](current/PLAN-0006-enterprise-ai-workspace-foundation.md)：Proposed / Revision 1 / BLOCKED。PLAN-0013 已 Integrated，仍需等待首个 Contract 真实切片完成后，交付 Workspace/Turn/AgentRun、Compiled Tool Catalog、Capability、Observation 和只读业务助手。
 4. 后续依次考虑 Knowledge/Evidence Projection、Analytics/Semantic Runtime、Approval/Finance/Legal 跨上下文切片；Platform Module Runtime、Marketplace、动态插件、Generated App Sandbox 不作为近期优先项。
 5. [PLAN-0015 Execution / Sandbox Service Boundary](current/PLAN-0015-execution-sandbox-service-boundary.md)：**Proposed / NOT ACTIVE，2026-09-24**。仅先冻结共享 Execution/Sandbox 基础设施边界与 Jarvis 语义兼容性，不抢占 PLAN-0014 或 Contract Business Vertical Slice，不选择 Docker/Kubernetes/microVM，也不激活新服务。
-6. [PLAN-0018 sqlx 0.9 迁移](current/PLAN-0018-sqlx-09-migration.md)：**Integrated，2026-11-20**。已合入 `main` @ `400c467`（PR #21），CI run `44689562232` 10/10 全绿；`sqlx 0.9.1` + `libsqlite3-sys 0.40.0` 已落地，`RUSTSEC-2026-0459` ignore 已删除，风险接受关闭。待后续按文档生命周期归档。
+6. [PLAN-0018 sqlx 0.9 迁移](current/PLAN-0018-sqlx-09-migration.md)：**Integrated / 归档 BLOCKED**。PR #21 已合入 `400c467`，`RUSTSEC-2026-0459` 风险接受关闭。[独立归档审查与关闭条件](../reports/2026-12-04-S0-MAINLINE-BASELINE.md#plan-0018-独立归档审查)
 
 ## 已归档计划
 

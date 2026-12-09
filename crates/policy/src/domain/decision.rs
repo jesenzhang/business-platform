@@ -112,6 +112,8 @@ pub struct PolicyDecision {
     pub matched_permission: Option<String>,
     /// Scope that matched (allow) or that the resource violated (mismatch).
     pub matched_scope: Option<ResourceScope>,
+    /// Earliest expiry of the binding used by this authorization decision.
+    pub valid_until: Option<chrono::DateTime<chrono::Utc>>,
     /// Stable policy reference for audit correlation.
     pub policy_reference: String,
     /// Per-binding explanations (empty for plain `Authorize`).
@@ -129,6 +131,7 @@ impl PolicyDecision {
             matched_binding: None,
             matched_permission: None,
             matched_scope: None,
+            valid_until: None,
             policy_reference: format!("policy:v1:{}", reason.as_str()),
             evaluations: Vec::new(),
         }
@@ -147,6 +150,7 @@ impl PolicyDecision {
             matched_binding: Some(binding_id),
             matched_permission: Some(permission.as_str().to_string()),
             matched_scope: Some(scope),
+            valid_until: None,
             policy_reference: format!("policy:v1:binding/{binding_id}"),
             evaluations: Vec::new(),
         }
@@ -161,6 +165,7 @@ impl PolicyDecision {
             matched_binding: None,
             matched_permission: Some(permission.as_str().to_string()),
             matched_scope: Some(ResourceScope::Tenant),
+            valid_until: None,
             policy_reference: "policy:v1:compat-management-claim".to_string(),
             evaluations: Vec::new(),
         }

@@ -7,7 +7,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use futures_util::StreamExt;
 use sha2::{Digest, Sha256};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use tokio_util::io::ReaderStream;
 use uuid::Uuid;
 
@@ -34,6 +34,21 @@ fn trace(mut error: ApiError, headers: &HeaderMap) -> ApiError {
         error = error.with_trace_id(request_id.to_string());
     }
     error
+}
+
+fn multipart_error(
+    error: &axum::extract::multipart::MultipartError,
+    headers: &HeaderMap,
+) -> ApiError {
+    use std::error::Error as _;
+    let limited_stream =
+        std::iter::successors(error.source(), |cause| std::error::Error::source(*cause))
+            .any(<dyn std::error::Error>::is::<http_body_util::LengthLimitError>);
+    let mut response = ApiError::validation("malformed multipart upload");
+    if error.status() == StatusCode::PAYLOAD_TOO_LARGE || limited_stream {
+        response.status_override = Some(StatusCode::PAYLOAD_TOO_LARGE);
+    }
+    trace(response, headers)
 }
 
 fn deterministic_document_id(tenant_id: Uuid, idempotency_key: &str) -> Uuid {
@@ -72,12 +87,129 @@ fn storage_error(_: StorageError) -> ApiError {
     })
 }
 
+pub(super) struct StagedUpload {
+    file: tokio::fs::File,
+    pub filename: String,
+    pub content_type: String,
+    pub sha256: [u8; 32],
+    pub size: u64,
+}
+
+impl StagedUpload {
+    pub async fn stream(&self) -> Result<object_storage::ObjectStream, ApiError> {
+        let input = self.file.try_clone().await.map_err(|_| {
+            ApiError::from(shared_kernel::error::AppError::Internal(
+                "upload staging failed".to_string(),
+            ))
+        })?;
+        Ok(Box::pin(ReaderStream::new(input).map(|chunk| {
+            chunk.map_err(|error| StorageError::Io(error.to_string()))
+        })))
+    }
+}
+
+pub(super) async fn stage_upload(
+    mut multipart: Multipart,
+    allowed_content_types: &[&str],
+    headers: &HeaderMap,
+) -> Result<StagedUpload, ApiError> {
+    let mut filename = None;
+    let mut content_type = None;
+    let staging_error = |_| {
+        trace(
+            ApiError::from(shared_kernel::error::AppError::Internal(
+                "upload staging failed".to_string(),
+            )),
+            headers,
+        )
+    };
+    // The operating system releases this anonymous file with the last handle,
+    // including when the upload process stops before initialization completes.
+    let staging_file = tempfile::tempfile().map_err(staging_error)?;
+    let mut file = tokio::fs::File::from_std(staging_file);
+    let mut size = 0_u64;
+    let mut content_hasher = Sha256::new();
+    let mut found_file = false;
+    while let Some(mut field) = multipart
+        .next_field()
+        .await
+        .map_err(|error| multipart_error(&error, headers))?
+    {
+        if field.name() != Some("file") {
+            while field
+                .chunk()
+                .await
+                .map_err(|error| multipart_error(&error, headers))?
+                .is_some()
+            {}
+            continue;
+        }
+        if found_file {
+            return Err(trace(
+                ApiError::validation("only one file is allowed"),
+                headers,
+            ));
+        }
+        found_file = true;
+        filename = field.file_name().map(ToOwned::to_owned);
+        content_type = field.content_type().map(ToOwned::to_owned);
+        while let Some(chunk) = field
+            .chunk()
+            .await
+            .map_err(|error| multipart_error(&error, headers))?
+        {
+            size = size.saturating_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
+            if size > MAX_UPLOAD_BYTES {
+                let mut error = ApiError::validation("upload exceeds the 10 MiB limit");
+                error.status_override = Some(StatusCode::PAYLOAD_TOO_LARGE);
+                return Err(trace(error, headers));
+            }
+            content_hasher.update(&chunk);
+            file.write_all(&chunk).await.map_err(|_| {
+                trace(
+                    ApiError::from(shared_kernel::error::AppError::Internal(
+                        "upload staging failed".to_string(),
+                    )),
+                    headers,
+                )
+            })?;
+        }
+    }
+    file.flush().await.map_err(|_| {
+        trace(
+            ApiError::from(shared_kernel::error::AppError::Internal(
+                "upload staging failed".to_string(),
+            )),
+            headers,
+        )
+    })?;
+    file.rewind().await.map_err(staging_error)?;
+
+    let filename = filename
+        .filter(|value| !value.trim().is_empty() && value.len() <= 500)
+        .ok_or_else(|| trace(ApiError::validation("file name is required"), headers))?;
+    let content_type = content_type
+        .filter(|value| allowed_content_types.contains(&value.as_str()))
+        .ok_or_else(|| trace(ApiError::validation("unsupported content type"), headers))?;
+    if !found_file {
+        return Err(trace(ApiError::validation("file is required"), headers));
+    }
+
+    Ok(StagedUpload {
+        file,
+        filename,
+        content_type,
+        size,
+        sha256: content_hasher.finalize().into(),
+    })
+}
+
 #[allow(clippy::too_many_lines)]
 pub async fn upload_document(
     axum::Extension(context): axum::Extension<TenantContext>,
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    mut multipart: Multipart,
+    multipart: Multipart,
 ) -> Result<Response, ApiError> {
     let tenant_id = Uuid::parse_str(&context.tenant_id)
         .map_err(|_| trace(ApiError::validation("invalid tenant context"), &headers))?;
@@ -104,92 +236,18 @@ pub async fn upload_document(
         )
     })?;
 
-    let mut filename = None;
-    let mut content_type = None;
-    let temporary_path = std::env::temp_dir().join(format!("bp-upload-{}.tmp", Uuid::now_v7()));
-    let mut file = tokio::fs::File::create(&temporary_path)
+    let staged = stage_upload(multipart, &ALLOWED_CONTENT_TYPES, &headers)
         .await
-        .map_err(|_| {
-            trace(
-                ApiError::from(shared_kernel::error::AppError::Internal(
-                    "upload staging failed".to_string(),
-                )),
-                &headers,
-            )
+        .map_err(|mut error| {
+            error.status_override = None;
+            error
         })?;
-    let mut size = 0_u64;
-    let mut content_hasher = Sha256::new();
-    let mut found_file = false;
-    while let Some(mut field) = multipart
-        .next_field()
-        .await
-        .map_err(|_| trace(ApiError::validation("malformed multipart upload"), &headers))?
-    {
-        if field.name() != Some("file") {
-            while field
-                .chunk()
-                .await
-                .map_err(|_| trace(ApiError::validation("malformed multipart upload"), &headers))?
-                .is_some()
-            {}
-            continue;
-        }
-        if found_file {
-            return Err(trace(
-                ApiError::validation("only one file is allowed"),
-                &headers,
-            ));
-        }
-        found_file = true;
-        filename = field.file_name().map(ToOwned::to_owned);
-        content_type = field.content_type().map(ToOwned::to_owned);
-        while let Some(chunk) = field
-            .chunk()
-            .await
-            .map_err(|_| trace(ApiError::validation("malformed multipart upload"), &headers))?
-        {
-            size = size.saturating_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
-            if size > MAX_UPLOAD_BYTES {
-                let _ = tokio::fs::remove_file(&temporary_path).await;
-                return Err(trace(
-                    ApiError::validation("upload exceeds the 10 MiB limit"),
-                    &headers,
-                ));
-            }
-            content_hasher.update(&chunk);
-            file.write_all(&chunk).await.map_err(|_| {
-                trace(
-                    ApiError::from(shared_kernel::error::AppError::Internal(
-                        "upload staging failed".to_string(),
-                    )),
-                    &headers,
-                )
-            })?;
-        }
-    }
-    file.flush().await.map_err(|_| {
-        trace(
-            ApiError::from(shared_kernel::error::AppError::Internal(
-                "upload staging failed".to_string(),
-            )),
-            &headers,
-        )
-    })?;
-    drop(file);
-
-    let filename = filename
-        .filter(|value| !value.trim().is_empty() && value.len() <= 500)
-        .ok_or_else(|| trace(ApiError::validation("file name is required"), &headers))?;
-    let content_type = content_type
-        .filter(|value| ALLOWED_CONTENT_TYPES.contains(&value.as_str()))
-        .ok_or_else(|| trace(ApiError::validation("unsupported content type"), &headers))?;
-    if !found_file {
-        let _ = tokio::fs::remove_file(&temporary_path).await;
-        return Err(trace(ApiError::validation("file is required"), &headers));
-    }
+    let size = staged.size;
+    let filename = staged.filename.clone();
+    let content_type = staged.content_type.clone();
 
     let document_id = deterministic_document_id(tenant_id, idempotency_key);
-    let content_sha256 = content_hasher.finalize();
+    let content_sha256 = staged.sha256;
     let content_sha256_hex = hex::encode(content_sha256);
     let revision_id = deterministic_revision_id(tenant_id, idempotency_key, &content_sha256);
     let mut name_digest = Sha256::new();
@@ -220,30 +278,17 @@ pub async fn upload_document(
     .map_err(|_| trace(ApiError::validation("invalid upload metadata"), &headers))?;
     let object_key = ObjectKey::new(document.object_key())
         .map_err(|_| trace(ApiError::validation("invalid upload key"), &headers))?;
-    let input = tokio::fs::File::open(&temporary_path).await.map_err(|_| {
-        trace(
-            ApiError::from(shared_kernel::error::AppError::Internal(
-                "upload staging failed".to_string(),
-            )),
-            &headers,
-        )
-    })?;
-    let body = ReaderStream::new(input)
-        .map(|chunk| chunk.map_err(|error| StorageError::Io(error.to_string())));
+    let body = staged
+        .stream()
+        .await
+        .map_err(|error| trace(error, &headers))?;
     let mut storage_metadata = BTreeMap::new();
     storage_metadata.insert("sha256".to_string(), content_sha256_hex);
     if let Err(error) = storage
         .objects
-        .put_stream(
-            &object_key,
-            Box::pin(body),
-            size,
-            &content_type,
-            &storage_metadata,
-        )
+        .put_stream(&object_key, body, size, &content_type, &storage_metadata)
         .await
     {
-        let _ = tokio::fs::remove_file(&temporary_path).await;
         return Err(trace(storage_error(error), &headers));
     }
 
@@ -252,7 +297,7 @@ pub async fn upload_document(
         .create
         .execute_with_id(Some(document_id), command)
         .await;
-    let _ = tokio::fs::remove_file(&temporary_path).await;
+
     match result {
         Ok(result) => {
             let status = if result.replayed {

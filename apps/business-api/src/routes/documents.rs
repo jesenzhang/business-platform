@@ -215,13 +215,24 @@ pub async fn create_document(
         .into_response())
 }
 
-pub async fn get_document(
+pub(super) async fn get_document(
     axum::Extension(context): axum::Extension<TenantContext>,
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path(document_id): Path<Uuid>,
+    managed: Option<crate::routes::contracts::ContractRequest>,
 ) -> Result<Response, ApiError> {
     let (tenant_id, _) = parse_context(&context).map_err(|error| trace_error(error, &headers))?;
+    if let Some(access) = managed {
+        access
+            .managed_target(
+                tenant_id,
+                document_id,
+                crate::routes::contracts::ManagedAccess::Read,
+            )
+            .await
+            .map_err(|error| trace_error(error, &headers))?;
+    }
     let result = state
         .documents
         .detail
@@ -236,13 +247,24 @@ pub async fn get_document(
         .into_response())
 }
 
-pub async fn list_documents(
+pub(super) async fn list_documents(
     axum::Extension(context): axum::Extension<TenantContext>,
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Query(params): Query<ListDocumentsParams>,
+    managed: Option<crate::routes::contracts::ContractRequest>,
 ) -> Result<Response, ApiError> {
     let (tenant_id, _) = parse_context(&context).map_err(|error| trace_error(error, &headers))?;
+    let visible = match managed {
+        Some(access) => {
+            access
+                .managed_scope()
+                .await
+                .map_err(|error| trace_error(error, &headers))?
+                .visible_managed_documents
+        }
+        None => vec![],
+    };
     let status = match params.status.as_deref() {
         None => None,
         Some("active") => Some(document::query::DocumentStatusFilter::Active),
@@ -264,17 +286,20 @@ pub async fn list_documents(
     let result = state
         .documents
         .list
-        .execute(document::query::DocumentListRequest {
-            tenant_id,
-            filter: document::query::DocumentListFilter {
-                status,
-                filename_contains: params.filename_contains,
-                created_after: params.created_after,
-                created_before: params.created_before,
+        .execute_scoped(
+            document::query::DocumentListRequest {
+                tenant_id,
+                filter: document::query::DocumentListFilter {
+                    status,
+                    filename_contains: params.filename_contains,
+                    created_after: params.created_after,
+                    created_before: params.created_before,
+                },
+                cursor,
+                limit: params.limit,
             },
-            cursor,
-            limit: params.limit,
-        })
+            &visible,
+        )
         .await
         .map_err(|error| trace_error(ApiError::from(error), &headers))?;
     let response = DocumentListResponse {
