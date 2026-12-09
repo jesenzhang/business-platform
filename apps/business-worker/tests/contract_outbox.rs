@@ -90,6 +90,9 @@ impl Workers {
             .env("BUSINESS_WORKER__STORAGE__BASE_DIR", &self.storage)
             .env("BUSINESS_WORKER__CONTRACT_OUTBOX__URL", &self.broker_url)
             .env("RUST_LOG", "info")
+            .env_remove("BUSINESS_WORKER__CONTRACT_OUTBOX__USERNAME")
+            .env_remove("BUSINESS_WORKER__CONTRACT_OUTBOX__PASSWORD")
+            .env_remove("BUSINESS_WORKER__CONTRACT_OUTBOX__TOKEN")
             .env_remove("BUSINESS_WORKER__CONTRACT_OUTBOX__TEST_PAUSE")
             .stdout(Stdio::from(File::create(&log)?));
         if let Some(pause) = pause {
@@ -374,6 +377,7 @@ fn start_production_worker(
         .env("BUSINESS_WORKER__CONTRACT_OUTBOX__USERNAME", username)
         .env("BUSINESS_WORKER__CONTRACT_OUTBOX__PASSWORD", password)
         .env("SSL_CERT_FILE", ca)
+        .env("RUST_LOG", "info")
         .env_remove("BUSINESS_WORKER__CONTRACT_OUTBOX__TOKEN")
         .env_remove("BUSINESS_WORKER__CONTRACT_OUTBOX__TEST_PAUSE")
         .env_remove("BUSINESS_WORKER__TEST_STEP_DELAY_MILLIS")
@@ -439,6 +443,9 @@ async fn assert_publish_denied(
 #[tokio::test]
 #[ignore = "requires dedicated PostgreSQL, MinIO and authenticated TLS JetStream fixtures; infrastructure gate"]
 async fn real_contract_outbox_production_tls_requires_scoped_jetstream_permissions() -> TestResult {
+    async_nats::rustls::crypto::ring::default_provider()
+        .install_default()
+        .map_err(|_| std::io::Error::other("could not initialize fixture TLS crypto provider"))?;
     let storage =
         PathBuf::from(std::env::var("CONTRACT_OUTBOX_TEST_STORAGE")?).join("production-tls");
     fs::create_dir_all(&storage)?;

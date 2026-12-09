@@ -283,6 +283,14 @@ async fn main() -> anyhow::Result<()> {
     config
         .validate()
         .map_err(|error| anyhow::anyhow!("worker configuration invalid: {error}"))?;
+    if config.contract_outbox.is_some() {
+        // async-nats uses the process default while the worker also links AWS-LC.
+        async_nats::rustls::crypto::ring::default_provider()
+            .install_default()
+            .map_err(|_| {
+                anyhow::anyhow!("could not initialize contract Outbox TLS crypto provider")
+            })?;
+    }
     let log_format =
         observability::LogFormat::parse(&config.observability.log_format).ok_or_else(|| {
             anyhow::anyhow!(
