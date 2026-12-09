@@ -2,7 +2,7 @@
 
 > 文档类型：Operations Runbook
 > 状态：Draft（PLAN-0012 T4.5）
-> 最后更新：2026-09-02
+> 最后更新：2026-12-09
 > 适用范围：business-api、business-worker、ai-worker、governance-worker、agent-adapter、business-console、PostgreSQL、对象存储（S3/MinIO）
 
 ## 1. 部署拓扑与进程
@@ -66,8 +66,14 @@
 
 - 所有进程配置校验 fail-fast；生产禁止 dev 认证、本地存储、`*` CORS；
 - 密钥/URL 经 `runtime-config` Secret/SecretUrl 承载，渲染时自动脱敏；
-- 安全扫描（cargo-audit/gitleaks/trivy）在 CI `security` job 强制；trivy 与演练用 MinIO `mc` 均为固定版本 + 显式维护的 SHA-256 校验，校验失败在下载后、执行前立即中止（维护策略见 `.github/workflows/ci.yml` 注释）；
+- 安全扫描（cargo-audit/gitleaks/trivy）在 CI `security` job 强制；trivy 与演练用 MinIO `mc` 均为固定版本 + 显式维护的 SHA-256 校验，校验失败在下载后、执行前立即中止（维护策略见 `scripts/ci-install-trivy.sh` 和 `.github/workflows/ci.yml`）；
 - 生产 AI provider endpoint 默认只允许 HTTPS 或 loopback；内网明文 HTTP 需显式 `ai_provider.allow_private_http = true` 并承担传输风险。
+
+### PLAN-0017 镜像门禁
+
+- `release-images` 构建 Linux amd64 的 API、组合 Rust 和 Console 镜像，校验运行用户和启动配置。镜像扫描针对构建产物的 OCI config digest，保留 Trivy 报告与 CycloneDX 软件物料清单。源码门禁另外覆盖 Cargo 和 npm 锁定依赖。
+- CI 默认拒绝镜像中的 HIGH 或 CRITICAL 发现。更新基础镜像时固定上游摘要并重跑构建、扫描、基础设施契约和备份恢复。CI 使用独立的 PostgreSQL 16 和 MinIO 测试容器及校验过的 `mc`。示例 Compose 的依赖镜像由各自环境管理。
+- 独立 API 镜像只包含生产配置模板。部署通过 `BUSINESS_API__DATABASE__URL`、`BUSINESS_API__AUTH__ISSUER_URL`、`BUSINESS_API__AUTH__AUDIENCE` 和环境专用存储参数注入运行配置。现场检查包含迁移、健康检查、OIDC 和回滚。CI 运行产物可供复审，镜像发布与预生产演练单独记录。
 
 ## 8. 已知缺口（v0.1）
 

@@ -24,7 +24,7 @@ RUN adduser -D -s /sbin/nologin appuser
 WORKDIR /app
 
 COPY --from=builder /app/target/release/business-api /app/business-api
-COPY config/ /app/config/
+COPY config/production.toml /app/config/production.toml
 COPY migrations/ /app/migrations/
 
 USER appuser
@@ -32,6 +32,6 @@ USER appuser
 EXPOSE 3000
 
 ENV RUST_LOG=info
-ENV APP_ENVIRONMENT=production
+ENV BUSINESS_API__ENV=production
 
 ENTRYPOINT ["/app/business-api"]

@@ -365,7 +365,7 @@ jobs:
           image_id="$(docker image inspect --format '{{.Id}}' "bp-release:$IMAGE")"
           test "$image_id" = "$(jq -er '."containerimage.config.digest"' "$RUNNER_TEMP/release-scan/build.json")"
           echo "RELEASE_IMAGE_ID=$image_id" >> "$GITHUB_ENV"
-      - name: Verify non-root Rust runtime and nginx configuration
+      - name: Verify non-root Rust runtime and Console HTTP
         env:
           IMAGE: ${{ matrix.image }}
         run: |
@@ -380,9 +380,31 @@ jobs:
               '
               ;;
             business-console)
-              docker run --rm "$RELEASE_IMAGE_ID" nginx -t
+              container="$(docker run --detach -p 127.0.0.1::4173 "$RELEASE_IMAGE_ID")"
+              cleanup() {
+                if [[ "$?" -ne 0 ]]; then docker logs "$container"; fi
+                docker rm --force "$container" >/dev/null
+              }
+              trap cleanup EXIT
+              test "$(docker exec "$container" id -u)" != 0
+              endpoint="$(docker port "$container" 4173/tcp)"
+              page="$(curl -fsS --retry 10 --retry-delay 1 --retry-all-errors "http://$endpoint/")"
+              grep -F '<div id="root"></div>' <<< "$page"
               ;;
           esac
+      - name: Verify the standalone API fails closed without production OIDC
+        if: matrix.image == 'business-api'
+        run: |
+          if output="$(timeout 20 docker run --rm --network none \
+              -e BUSINESS_API__DATABASE__URL=postgres://127.0.0.1/unused \
+              "$RELEASE_IMAGE_ID" 2>&1)"; then
+            echo "::error::The API started without production authentication"
+            exit 1
+          else
+            status=$?
+          fi
+          test "$status" = 1
+          grep -F 'auth.audience must be configured in production' <<< "$output"
       - name: Scan the built release image
         if: always() && env.RELEASE_IMAGE_ID != ''
         run: |
