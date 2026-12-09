@@ -4,7 +4,7 @@
 
 ## 当前状态
 
-**v0.1 预生产版本已发布**。发布基线为 PLAN-0012，annotated tag `v0.1` 指向 `2383651`。发布后的主干已集成 PLAN-0013 身份与授权、Astryx 控制台和 PLAN-0018 SQLx 迁移。2026-12-09 审计修复合入后，`origin/main` 为 `87a65ae`。[主干 CI](https://github.com/jesenzhang/business-platform/actions/runs/48254195599) · [事实基线](docs/reports/2026-12-04-S0-MAINLINE-BASELINE.md)
+**v0.1 预生产版本已发布**。发布基线为 PLAN-0012，annotated tag `v0.1` 指向 `2383651`。发布后的主干已集成 PLAN-0013 身份与授权、Astryx 控制台和 PLAN-0018 SQLx 迁移。2026-12-09，合同切片合入主干 `e9b85de`。[主干 CI](https://github.com/jesenzhang/business-platform/actions/runs/48257746730) · [事实基线](docs/reports/2026-12-04-S0-MAINLINE-BASELINE.md)
 
 已具备的主要运行能力：
 
@@ -18,11 +18,11 @@
 
 尚未完整实现的关键能力：
 
-- **业务切片**：Contract 首个完整闭环已通过候选验收，交付分支为 Draft PR #29。Finance、Approval、Legal、Project 未交付正式业务切片。
+- **业务切片**：Contract 首个完整闭环已通过验收并合入主干。Finance、Approval、Legal、Project 未交付正式业务切片。
 - **Enterprise AI Workspace**：Workspace/Turn/AgentRun/Capability/Observation 尚未实现；现有 MCP adapter 不等于完整 Agent Runtime。
 - Analytics/Semantic Runtime、Knowledge/RAG、通用 Workflow、Generated App Sandbox 尚未实现。
 
-[PLAN-0017 Contract Business Vertical Slice](docs/plans/current/PLAN-0017-contract-business-vertical-slice.md) 已激活。S2–S5 均通过独立复审和固定提交 CI，合同业务已接入 Astryx 控制台，S6 固定候选已通过组合实栈、性能、恢复、镜像扫描及独立验收。PLAN-0014 并行推进质量治理，R2 准入独立判定。PLAN-0006 Revision 1 等待合同切片集成。
+[PLAN-0017 Contract Business Vertical Slice](docs/plans/archive/2026/PLAN-0017-contract-business-vertical-slice.md) 已集成并归档。合同业务已接入 Astryx 控制台，S6 固定候选已通过组合实栈、性能、恢复、镜像扫描及独立验收。PLAN-0014 继续推进 R2 质量治理，PLAN-0006 Revision 1 保持 Proposed / BLOCKED。
 
 ## 权威文档
 

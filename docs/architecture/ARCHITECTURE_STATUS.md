@@ -1,9 +1,10 @@
 # 架构实施状态
 
 > 文档类型：Living Document
-> 最后更新：2026-12-06
-> 当前基线（2026-12-04）：`origin/main` `00c0ab53f2d4439a67bc86d998de5f5541262124`，[主干 CI 47255857911](https://github.com/jesenzhang/business-platform/actions/runs/47255857911) 十项全部通过。[S0 事实基线与分支处置](../reports/2026-12-04-S0-MAINLINE-BASELINE.md)
-> 当前计划：PLAN-0017 Active，Gate-0、Gate-1 与 S2–S5 均 PASS，S6 为 Accepted Candidate，固定候选在 Draft PR #29。PLAN-0014 并行 Active / Review-first，R2 BLOCKED。PLAN-0006 Revision 1 Proposed / BLOCKED。
+> 最后更新：2026-12-09
+> 当前交付基线（2026-12-09）：PLAN-0017 经 PR #29 合入 `origin/main`，提交为 `e9b85de0534baf1052c809fcc33f249dcb9ab7de`。 [主干 CI 48257746730](https://github.com/jesenzhang/business-platform/actions/runs/48257746730) [S6 验收记录](../reports/2026-12-08-PLAN-0017-S6-ACCEPTANCE.md)
+> 历史 S0 核验基线（2026-12-04）：`00c0ab53f2d4439a67bc86d998de5f5541262124` 的主干 CI 十项全部通过。 [主干 CI 47255857911](https://github.com/jesenzhang/business-platform/actions/runs/47255857911) [S0 事实基线与分支处置](../reports/2026-12-04-S0-MAINLINE-BASELINE.md)
+> 当前计划：PLAN-0017 Integrated / Archived，PR #29 已合入。PLAN-0014 并行 Active / Review-first，R2 BLOCKED。PLAN-0006 Revision 1 Proposed / BLOCKED。
 > 集成方式：GitHub PR merge
 > Analytics/Visualization：Baseline 已建立，运行时尚未实现
 > SaaS Platform：2026-09-23 经 ADR-0025 Accepted，`SAAS_PLATFORM_ARCHITECTURE.md` 与 `SAAS_MODULE_STANDARD.md` 已晋升 Baseline；复用现有 BusinessModuleManifest/compiler 与 PLAN-0013 IAM，不激活新 runtime
@@ -402,7 +403,7 @@ Identity / Authorization 现状：
 Enterprise AI Workspace 现状：
 
 - 架构 Baseline、ADR-0018、Ever Gauzy/Cloudflare OS 参考和 PLAN-0006 Revision 1 已形成；
-- `crates/agent-integration` 仍只有 TODO 骨架；PLAN-0006 Revision 1 在 Identity/Authorization + Contract slice 前 BLOCKED；
+- `crates/agent-integration` 仍只有 TODO 骨架。Identity/Authorization 和 Contract 切片已集成，PLAN-0006 Revision 1 等待独立激活评审。
 - apps/agent-adapter 在 PLAN-0007 中提供窄的 HTTP MCP read-only adapter；PLAN-0006 的 Workspace/Agent Runtime 仍未实现；
 - Workspace/Conversation/Thread/Turn 尚未实现；
 - Skill/Context/Tool Registry 尚未实现；
@@ -553,7 +554,7 @@ PLAN-0004：Integrated / Archived（main `12454709a88fde16f7769af27a75e79c4bc098
 PLAN-0005：Integrated / Archived（main `9056db7a1ff780ecbaaa7afb81e070e7f77c45ac`；Implementation `24e70f4182ca3315d94033178952113c4faba717`；Candidate `9056db7a1ff780ecbaaa7afb81e070e7f77c45ac`；Main CI `31026047403`；Windows PostgreSQL/MinIO NOT RUN）
 PLAN-0008：Integrated / Archived（Base `35d1d01fd49a70ee996fbb5fb72818a632989efe`；Implementation/runtime `70469be26cb009c23f1a77c1553947522ba82aed`；Final Candidate/Integration `7eb5421e492a11c0ac20b17f8fd5c3a034f7a29b`；Feature CI `31353149398`；Main CI `31353409550`；本机 PostgreSQL/MinIO NOT RUN）
 Analytics/Visualization：Baseline（ADR-0017）；运行时实现尚未开始
-PLAN-0006：Revision 1 / Proposed / BLOCKED（ADR-0018/0021/0022/0024；planning base `b9eadf8f1b2b46c88f40f2defc88ffcb8bdb0b34`；activation requires Contract vertical slice Integrated；PLAN-0013 已 Integrated）
+PLAN-0006：Revision 1 / Proposed / BLOCKED（ADR-0018/0021/0022/0024；planning base `b9eadf8f1b2b46c88f40f2defc88ffcb8bdb0b34`；PLAN-0013 和 Contract 切片已 Integrated，待独立激活评审）
 PLAN-0013：Integrated / Archived（Identity and Authorization Foundation；PlatformUser/TenantMembership/Organization/Role/Permission/RoleBinding/ResourceScope/Policy；分支 `feat/PLAN-0013-identity-and-authorization-foundation`，代码 head `1990a33`；独立审阅修订 C1+M1-M5 完成；Feature CI `35418654378` 十作业全绿；merge `d3a9196`（PR #17），Main CI `35426688873` 全绿；完成审计 `docs/reports/PLAN-0013-COMPLETION-AUDIT.md`）
 
 PLAN-0007：Integrated / Archived（Business Console、Public REST Contract、CLI、read-only MCP；implementation `ec6cff141a89dcdf5de2f2ea2b8b001384f88755`；completion audit `docs/reports/PLAN-0007-COMPLETION-AUDIT.md`，由 PLAN-0012 M0 完成；全部门禁 PASS 或带原因 NOT RUN，Windows PostgreSQL/MinIO 与本地 Playwright NOT RUN）
@@ -575,7 +576,7 @@ Integrated / Archived：独立审阅修订（C1 + M1-M5）完成后经 PR #17 �
 
 ### Contract Business Vertical Slice
 
-[PLAN-0017](../plans/current/PLAN-0017-contract-business-vertical-slice.md) 已激活。切片复用已集成的 Identity/Authorization、Document Revision/Evidence、Business Application Contract 和 Business Console。
+[PLAN-0017](../plans/archive/2026/PLAN-0017-contract-business-vertical-slice.md) 已集成并归档。切片复用已集成的 Identity/Authorization、Document Revision/Evidence、Business Application Contract 和 Business Console。
 
 ### 依赖与前端基线
 
@@ -583,7 +584,7 @@ PLAN-0016 已归档，控制台采用 Accepted ADR-0027 的 Astryx。PLAN-0018 �
 
 ### PLAN-0006 Revision 1
 
-仅在 Contract slice Integrated 后激活（PLAN-0013 已 Integrated）。首批 Agent Tool 只读，并且
+Contract slice 与 PLAN-0013 已 Integrated。PLAN-0006 Revision 1 仍保持 Proposed / BLOCKED，等待独立激活评审。首批 Agent Tool 只读，并且
 只能调用已发布的 Application Query；Capability 只能缩小当前用户权限。
 
 ## 9. 下一次更新条件
