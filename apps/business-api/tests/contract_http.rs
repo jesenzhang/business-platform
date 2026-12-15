@@ -100,6 +100,120 @@ async fn upload_fixture(
 }
 
 #[tokio::test]
+async fn formal_contract_writes_require_canonical_civil_dates_before_replay() {
+    let app = sqlite_app(Some(ROOT)).await;
+    grant(
+        &app,
+        ROOT,
+        &["contract.read", "contract.create", "contract.update"],
+        "contract-date-editor",
+    )
+    .await;
+    let (status, unit) = post_as(
+        &app,
+        "/api/v1/admin/organization-units",
+        ROOT,
+        json!({"unit_type":"company", "name":"Civil date fixture"}),
+        "date-unit",
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{unit}");
+    let organization = uuid(data(&unit), "unit_id");
+    let created = exercise_date_write(
+        &app,
+        Method::POST,
+        "/api/v1/contracts",
+        "create-date",
+        json!({"organization_unit_id":organization, "title":"First", "effective_on":"2028-02-29"}),
+        "effective_on",
+        StatusCode::CREATED,
+    )
+    .await;
+    assert_eq!(created["version_no"], 1);
+    let id = uuid(&created, "contract_id");
+    let uri = format!("/api/v1/contracts/{id}");
+    let updated = exercise_date_write(
+        &app,
+        Method::PATCH,
+        &format!("{uri}/draft"),
+        "edit-date",
+        json!({
+            "expected_version": 1, "title": "Second",
+            "effective_on": null, "expires_on": "2028-02-29",
+        }),
+        "expires_on",
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(updated["version_no"], 2);
+    let (status, detail) = get_as(&app, &uri, ROOT).await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert_eq!(data(&detail)["aggregate_version"], 2);
+    assert_eq!(data(&detail)["fields"]["effective_on"], Value::Null);
+    assert_eq!(data(&detail)["fields"]["expires_on"], "2028-02-29");
+}
+
+async fn exercise_date_write(
+    app: &TestApp,
+    method: Method,
+    target: &str,
+    key: &str,
+    body: Value,
+    leap_field: &str,
+    success: StatusCode,
+) -> Value {
+    let bearer = token(ROOT, app.tenant, None);
+    let write = |payload| {
+        call(
+            app.router.clone(),
+            harness::request(
+                method.clone(),
+                target,
+                Some(&bearer),
+                Some(payload),
+                Some(key),
+            ),
+        )
+    };
+    for field in ["effective_on", "expires_on"] {
+        for value in [
+            "2028-2-29",
+            "2028-02-9",
+            "2028- 2-29",
+            "+2028-02-29",
+            "2027-02-29",
+            "0000-01-01",
+        ] {
+            let mut invalid = body.clone();
+            invalid[field] = json!(value);
+            let (status, error) = write(invalid).await;
+            assert_eq!(
+                status,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{method} {field}={value}: {error}"
+            );
+            assert_eq!(error["code"], "CONTRACT_VALIDATION_FAILED");
+        }
+    }
+    let (status, result) = write(body.clone()).await;
+    assert_eq!(status, success, "{result}");
+    let mut alias = body.clone();
+    alias[leap_field] = json!("2028-2-29");
+    let (status, error) = write(alias).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{error}");
+    assert_eq!(error["code"], "CONTRACT_VALIDATION_FAILED");
+    let mut changed = body.clone();
+    changed[leap_field] = json!("2028-03-01");
+    let (status, conflict) = write(changed).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{conflict}");
+    assert_eq!(conflict["code"], "IDEMPOTENCY_KEY_REUSE");
+    let (status, replay) = write(body).await;
+    assert_eq!(status, success, "{replay}");
+    assert_eq!(data(&result), data(&replay));
+    data(&result).clone()
+}
+
+#[tokio::test]
 async fn managed_upload_replays_exact_revision_and_legacy_reads_enforce_scope() {
     exercise_contract_http(sqlite_app(Some(ROOT)).await, WorkerMode::None).await;
 }

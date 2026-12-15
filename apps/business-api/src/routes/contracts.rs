@@ -552,13 +552,30 @@ struct AmountBody {
 fn fields(
     title: &str,
     amount: Option<AmountBody>,
-    effective_on: Option<NaiveDate>,
-    expires_on: Option<NaiveDate>,
+    effective_on: Option<String>,
+    expires_on: Option<String>,
 ) -> Result<Fields, Error> {
     let amount = amount
         .map(|amount| Money::parse(&amount.value, amount.currency))
         .transpose()?;
-    Ok(Fields::new(title, amount, effective_on, expires_on)?)
+    // Chrono alone accepts unpadded components. Reject aliases before the
+    // command fingerprint is built, including on an idempotent replay.
+    let civil_date = |value: String| {
+        if value.len() != 10 {
+            return Err(Error::InvalidRequest);
+        }
+        value
+            .parse::<NaiveDate>()
+            .ok()
+            .filter(|date| date.to_string() == value)
+            .ok_or(Error::InvalidRequest)
+    };
+    Ok(Fields::new(
+        title,
+        amount,
+        effective_on.map(civil_date).transpose()?,
+        expires_on.map(civil_date).transpose()?,
+    )?)
 }
 
 #[derive(Deserialize)]
@@ -567,8 +584,8 @@ struct CreateBody {
     organization_unit_id: Uuid,
     title: String,
     amount: Option<AmountBody>,
-    effective_on: Option<NaiveDate>,
-    expires_on: Option<NaiveDate>,
+    effective_on: Option<String>,
+    expires_on: Option<String>,
 }
 
 async fn create(
@@ -603,8 +620,8 @@ struct UpdateBody {
     expected_version: i64,
     title: String,
     amount: Option<AmountBody>,
-    effective_on: Option<NaiveDate>,
-    expires_on: Option<NaiveDate>,
+    effective_on: Option<String>,
+    expires_on: Option<String>,
 }
 
 fn route_path<T>(
