@@ -25,7 +25,7 @@ export type ContractVersion = ContractRevision & {
   recorded_at: string
   source?: Source
   candidate?: { candidate_id: string; candidate_version: number; review_id: string }
-  signature?: { signed_at: string; signed_by: string }
+  signature?: { version_no: number; signed_at: string; signed_by: string }
 }
 export type ContractDetail = ContractVersion & { linked_source?: Source }
 export type ContractFilter = { status?: ContractStatus; organization_unit_id?: string; cursor?: string }

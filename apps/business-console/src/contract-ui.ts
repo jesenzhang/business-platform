@@ -1,5 +1,11 @@
 import { useRef } from 'react'
-import type { Field } from './contract-api'
+import type { ContractVersion, Field } from './contract-api'
+
+// Status describes the aggregate even for earlier versions. Only the attached
+// signature identifies a recorded signing, not the legal signatory.
+export function signatureForVersion({ signature, status, version_no }: Pick<ContractVersion, 'signature' | 'status' | 'version_no'>) {
+  return status === 'signed' && signature && signature.version_no === version_no ? signature : undefined
+}
 
 export const fieldLabels: Record<Field, string> = {
   title: 'Title',
