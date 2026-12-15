@@ -195,3 +195,53 @@ fn duplicates_malformed_values_and_trailing_data_cannot_supply_evidence(
         .is_empty());
     Ok(())
 }
+
+#[test]
+fn positional_amount_in_source_cannot_be_used_as_evidence() -> Result<(), ExtractionError> {
+    let source = request(
+        "application/json",
+        r#"{"title":"Fixture","amount":["125.00","USD"]}"#,
+    );
+    let output = r#"{"fields":[
+      {"field":"amount","value":{"value":"125","currency":"USD"},"line_start":1,"line_end":1},
+      {"field":"title","value":"Fixture","line_start":1,"line_end":1}
+    ]}"#;
+    for (payload, evidence) in [
+        deterministic_contract_fields(&source)?,
+        verify_contract_suggestions(&source, output)?,
+    ] {
+        assert_eq!(payload.title.as_deref(), Some("Fixture"));
+        assert!(!payload.fields.contains_key("amount"));
+        assert_eq!(bounds(&evidence), [("title", 1, 1)]);
+    }
+    Ok(())
+}
+
+#[test]
+fn positional_provider_amount_cannot_be_used_as_evidence() -> Result<(), ExtractionError> {
+    let source = request("text/plain", "Title: Fixture\nAmount: USD 125.00");
+    let output = r#"{"fields":[
+      {"field":"amount","value":["125","USD"],"line_start":2,"line_end":2},
+      {"field":"title","value":"Fixture","line_start":1,"line_end":1}
+    ]}"#;
+    let (payload, evidence) = verify_contract_suggestions(&source, output)?;
+    assert_eq!(payload.title.as_deref(), Some("Fixture"));
+    assert!(!payload.fields.contains_key("amount"));
+    assert_eq!(bounds(&evidence), [("title", 1, 1)]);
+    Ok(())
+}
+
+#[test]
+fn provider_rejects_non_object_envelopes_and_non_string_field_names() {
+    let source = request("text/plain", "Title: Fixture");
+    for output in [
+        r#"[[{"field":"title","value":"Fixture","line_start":1,"line_end":1}]]"#,
+        r#"{"fields":[["title","Fixture",1,1]]}"#,
+        r#"{"fields":[{"field":{"title":null},"value":"Fixture","line_start":1,"line_end":1}]}"#,
+    ] {
+        assert!(matches!(
+            verify_contract_suggestions(&source, output),
+            Err(ExtractionError::AiInvalidResponse)
+        ));
+    }
+}

@@ -435,6 +435,20 @@ async fn exercise_contract_http(app: TestApp, mode: WorkerMode) {
         }
         approve_and_sign(&app, contract, document, job, &editor).await;
         verify_other_frozen_fixtures(&app, organization, mode).await;
+        // A reviewer accepting a candidate does not turn a positional
+        // amount into evidence for Apply. This is not a frozen v1 sample.
+        verify_fixture_apply(
+            &app,
+            organization,
+            &FrozenFixture {
+                filename: "array-amount.json",
+                media_type: "application/json",
+                content: r#"{"title":"Fixture","amount":["125.00","USD"]}"#,
+                expected: None,
+            },
+            mode,
+        )
+        .await;
     } else {
         let (status, cancelled) = post_as(
             &app,

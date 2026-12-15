@@ -45,8 +45,7 @@ impl TryFrom<&str> for ContractMediaType {
     }
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 enum Field {
     Amount,
     EffectiveOn,
@@ -93,17 +92,28 @@ struct Amount {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct SuggestionBatch {
-    fields: Vec<Suggestion>,
+struct SuggestionBatch<'a> {
+    #[serde(borrow)]
+    fields: Vec<&'a RawValue>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Suggestion {
-    field: Field,
-    value: Box<RawValue>,
+struct Suggestion<'a> {
+    field: String,
+    #[serde(borrow)]
+    value: &'a RawValue,
     line_start: u32,
     line_end: u32,
+}
+
+// Serde structs also accept positional sequences. Only named members can
+// establish evidence; deserialize from the original JSON to retain duplicates.
+fn json_object<'a, T: Deserialize<'a>>(text: &'a str) -> Option<T> {
+    if !text.trim_start_matches(json_space).starts_with('{') {
+        return None;
+    }
+    serde_json::from_str(text).ok()
 }
 
 /// Build the deterministic candidate from unambiguous source values only.
@@ -123,13 +133,16 @@ pub fn verify_contract_suggestions(
     if model_output.len() > MAX_MODEL_OUTPUT_BYTES {
         return Err(ExtractionError::AiInvalidResponse);
     }
-    let batch: SuggestionBatch =
-        serde_json::from_str(model_output).map_err(|_| ExtractionError::AiInvalidResponse)?;
+    let batch: SuggestionBatch<'_> =
+        json_object(model_output).ok_or(ExtractionError::AiInvalidResponse)?;
     let source = read_source(request)?;
     let mut verified = Observations::new();
-    for suggestion in batch.fields {
-        let field = suggestion.field;
-        let proposed = normalize_json(field, &suggestion.value).map(|value| Observation {
+    for entry in batch.fields {
+        let suggestion: Suggestion<'_> =
+            json_object(entry.get()).ok_or(ExtractionError::AiInvalidResponse)?;
+        let field =
+            Field::from_json_key(&suggestion.field).ok_or(ExtractionError::AiInvalidResponse)?;
+        let proposed = normalize_json(field, suggestion.value).map(|value| Observation {
             value,
             start: suggestion.line_start,
             end: suggestion.line_end,
@@ -316,7 +329,7 @@ fn next_line(from: u32, start: &str, rest: &str) -> u32 {
 fn normalize_json(field: Field, raw: &RawValue) -> Option<Value> {
     match field {
         Field::Amount => {
-            let amount: Amount = serde_json::from_str(raw.get()).ok()?;
+            let amount: Amount = json_object(raw.get())?;
             normalize_amount(&amount.value, &amount.currency)
         }
         Field::Title => normalize_title(&serde_json::from_str::<String>(raw.get()).ok()?),
