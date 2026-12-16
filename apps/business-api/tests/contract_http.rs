@@ -549,6 +549,24 @@ async fn exercise_contract_http(app: TestApp, mode: WorkerMode) {
         }
         approve_and_sign(&app, contract, document, job, &editor).await;
         verify_other_frozen_fixtures(&app, organization, mode).await;
+        // Do not let the encoding signature hide a competing amount, or
+        // shift the evidence lines of a valid source during Apply.
+        for fixture in [
+            FrozenFixture {
+                filename: "bom-conflict.txt",
+                media_type: "text/plain",
+                content: "\u{feff}Amount: CNY 900\nTitle: Pilot\nAmount: CNY 90",
+                expected: None,
+            },
+            FrozenFixture {
+                filename: "bom-unique.md",
+                media_type: "text/markdown",
+                content: "\u{feff}# Pilot\n- Amount: CNY 90",
+                expected: Some(("Pilot", "90.00", "CNY", 1, 2)),
+            },
+        ] {
+            verify_fixture_apply(&app, organization, &fixture, mode).await;
+        }
         // A reviewer accepting a candidate does not turn a positional
         // amount into evidence for Apply. This is not a frozen v1 sample.
         verify_fixture_apply(

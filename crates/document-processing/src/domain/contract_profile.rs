@@ -219,9 +219,16 @@ fn payload_and_evidence(
 
 fn text_fields(text: &str, markdown: bool) -> Observations {
     let mut observations = Observations::new();
+    // A UTF-8 signature belongs to the file, not its first field. Keep the
+    // original artifact and all line coordinates intact.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut lines = text.lines().enumerate().peekable();
     while let Some((index, line)) = lines.next() {
         let Some((field, raw)) = text_member(line, markdown) else {
+            continue;
+        };
+        let Some(raw) = raw else {
+            record(&mut observations, field, None);
             continue;
         };
         let start = u32::try_from(index + 1).unwrap_or(u32::MAX);
@@ -240,7 +247,19 @@ fn text_fields(text: &str, markdown: bool) -> Observations {
     observations
 }
 
-fn text_member(line: &str, markdown: bool) -> Option<(Field, &str)> {
+// A malformed label still competes with other occurrences and cannot be
+// consumed as a continuation. Never derive a value from repaired text.
+fn text_member(line: &str, markdown: bool) -> Option<(Field, Option<&str>)> {
+    if let Some((field, raw)) = parse_text_member(line, markdown) {
+        return Some((field, Some(raw)));
+    }
+    if !line.contains('\u{feff}') {
+        return None;
+    }
+    parse_text_member(&line.replace('\u{feff}', ""), markdown).map(|(field, _)| (field, None))
+}
+
+fn parse_text_member(line: &str, markdown: bool) -> Option<(Field, &str)> {
     let line = line.trim();
     if markdown {
         if let Some(heading) = line.strip_prefix("# ") {
