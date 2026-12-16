@@ -24,7 +24,10 @@ export type ContractVersion = ContractRevision & {
   fields: ContractFields
   recorded_at: string
   source?: Source
-  candidate?: { candidate_id: string; candidate_version: number; review_id: string }
+  candidate?: {
+    candidate_id: string; candidate_version: number; review_id: string
+    evidence: Array<EvidenceLocation & { field: Field }>
+  }
   signature?: { version_no: number; signed_at: string; signed_by: string }
 }
 export type ContractDetail = ContractVersion & { linked_source?: Source }

@@ -14,6 +14,13 @@ export const fieldLabels: Record<Field, string> = {
   expires_on: 'Expiry date',
 }
 
+// Official version evidence covers only the fields actually applied, not every extraction result.
+export function applicationForVersion({ source, candidate }: Pick<ContractVersion, 'source' | 'candidate'>) {
+  if (!source || !candidate?.candidate_id || !candidate.review_id || !candidate.evidence?.length) return
+  if (candidate.evidence.some((row) => row.revision_id !== source.revision_id || !Object.hasOwn(fieldLabels, row.field))) return
+  return { ...candidate, labels: candidate.evidence.map((row) => fieldLabels[row.field]).join(', ') }
+}
+
 export function formatField(value: unknown): string {
   if (typeof value === 'string') return value
   if (value && typeof value === 'object' && 'value' in value && 'currency' in value

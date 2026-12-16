@@ -23,7 +23,7 @@ import {
   type Amount, type ContractFields, type ContractFilter, type ContractStatus, type ContractSummary, type ContractVersion, type Field,
 } from './contract-api'
 import { ContractSource, SourcePreview, SignatureAction } from './contract-workflow'
-import { fieldLabels, formatField, signatureForVersion, useCommandKey } from './contract-ui'
+import { applicationForVersion, fieldLabels, formatField, signatureForVersion, useCommandKey } from './contract-ui'
 
 const statuses = [
   { value: 'all', label: 'All statuses' },
@@ -189,6 +189,7 @@ function ContractRecord({ id }: { id: string }) {
   if (query.isError) return <ErrorState error={query.error} />
   const record = query.data
   const signature = signatureForVersion(record)
+  const application = applicationForVersion(record)
   return <VStack gap={4}>
     <Link href="/contracts">All contracts</Link>
     <PageHeader title={record.fields.title} description={`Version ${record.version_no} · record revision ${record.aggregate_version}`}
@@ -197,6 +198,7 @@ function ContractRecord({ id }: { id: string }) {
       <VStack gap={3}>
         <Heading level={2}>Official fields</Heading>
         <Fields version={record} />
+        {application && <Text>Candidate applied to version {record.version_no} · {application.labels}</Text>}
         {signature && <Text>Signature recorded for version {record.version_no} by {signature.signed_by} on {new Date(signature.signed_at).toLocaleString()}</Text>}
         {record.status === 'draft' && <HStack gap={2} wrap="wrap">
           <Button label="Edit draft" variant="secondary" isDisabled={!!edit} onClick={() => setEdit((open) => open ?? record)} />
@@ -226,22 +228,26 @@ function ContractHistory({ id }: { id: string }) {
       <Heading level={2}>Version history</Heading>
       {query.isPending && <Loading />}
       {query.error && <ErrorState error={query.error} />}
-      {query.data?.items.map((version) => {
+      {query.isSuccess && query.data.items.map((version) => {
         const signature = signatureForVersion(version)
+        const application = applicationForVersion(version)
         const label = `Version ${version.version_no} · ${version.fields.title} · ${new Date(version.recorded_at).toLocaleDateString()}`
+          + (application ? ` · Candidate applied: ${application.labels}` : '')
         return <Collapsible key={version.version_no} defaultIsOpen={false}
           trigger={signature ? `Signature recorded · ${label}` : label}>
           <VStack gap={3}>
             {signature && <Text>Recorded by {signature.signed_by} on {new Date(signature.signed_at).toLocaleString()}</Text>}
             <Fields version={version} />
-            {version.candidate && <Text>Candidate {version.candidate.candidate_id} · review {version.candidate.review_id}</Text>}
+            {application && <Text className="break-all">
+              Candidate {application.candidate_id} · revision {application.candidate_version} · review {application.review_id}
+            </Text>}
             {version.source && <SourcePreview contractId={id} source={version.source} />}
           </VStack>
         </Collapsible>
       })}
       <HStack gap={2} wrap="wrap">
         {cursor && <Button label="Newest versions" variant="secondary" onClick={() => setCursor(undefined)} />}
-        {query.data?.next_cursor && <Button label="Older versions" variant="secondary" onClick={() => setCursor(query.data?.next_cursor ?? undefined)} />}
+        {query.isSuccess && query.data.next_cursor && <Button label="Older versions" variant="secondary" onClick={() => setCursor(query.data?.next_cursor ?? undefined)} />}
       </HStack>
     </VStack>
   </Card>
