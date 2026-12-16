@@ -197,3 +197,39 @@ fn rejects_misbound_evidence_and_corrupt_historical_source() -> Result<(), Contr
     );
     Ok(())
 }
+
+#[test]
+fn matching_values_bind_source_only_via_draft_save() -> Result<(), ContractError> {
+    let actor = id(5)?;
+    let source = source()?;
+    let mut contract = Contract::create(
+        id(1)?,
+        id(2)?,
+        id(3)?,
+        fields("Accepted title")?,
+        actor,
+        now(),
+    )?;
+    contract.link(1, source)?;
+    let linked = contract.clone();
+    assert_eq!(
+        contract.apply_candidate(2, patch(source)?, actor, now()),
+        Err(ContractError::NoChange)
+    );
+    assert_eq!(contract, linked);
+    assert_eq!(
+        contract.sign(2, 1, source, actor, now()),
+        Err(ContractError::ContentRevisionMismatch)
+    );
+
+    contract.update_draft(2, fields("Accepted title")?, actor, now())?;
+    assert_eq!(contract.current().number(), 2);
+    assert_eq!(contract.current().source(), Some(source));
+    assert!(contract.current().candidate().is_none());
+    assert_eq!(
+        contract.update_draft(3, fields("Accepted title")?, actor, now()),
+        Err(ContractError::NoChange)
+    );
+    contract.sign(3, 2, source, actor, now())?;
+    Ok(())
+}

@@ -177,4 +177,42 @@ test('records a signed contract from authorized source evidence through the real
   await expect(results.getByRole('link', { name: 'Facility Inspection Agreement' })).toBeVisible()
   await expect(results.getByText(unit.unit_id)).toBeVisible()
   await capture('contract-list-mobile')
+
+  await test.step('a matching extraction needs a draft source version, not an empty application', async () => {
+    const matching = await post('/contracts', {
+      organization_unit_id: unit.unit_id, title: 'Facility Inspection Agreement', amount: { currency: 'CNY', value: '1200.50' },
+      effective_on: '2027-01-05', expires_on: '2027-06-30',
+    })
+    await page.goto('/contracts/' + matching.contract_id)
+    await page.locator('input[type="file"]').setInputFiles({
+      name: 'matching.txt', mimeType: 'text/plain', buffer: fixtureBytes,
+    })
+    await page.getByRole('button', { name: 'Upload document' }).click()
+    await page.getByRole('button', { name: 'Link uploaded revision' }).click()
+    await page.getByRole('button', { name: 'Extract contract fields' }).click()
+    await page.getByRole('button', { name: 'Accept candidate' }).click({ timeout: 25_000 })
+    const writes: string[] = []
+    page.on('request', (req) => {
+      if (['POST', 'PATCH', 'DELETE', 'PUT'].includes(req.method())) writes.push(req.method() + ' ' + new URL(req.url()).pathname)
+    })
+    for (const name of ['Apply title', 'Apply amount', 'Apply effective date', 'Apply expiry date']) {
+      await page.getByRole('checkbox', { name }).check()
+    }
+    await expect(page.getByRole('button', { name: 'Preview selected changes' })).toBeDisabled()
+    await expect(page.getByText(/save a new draft version/)).toBeVisible()
+    await expect(page.getByRole('button', { name: 'Prepare signature record' })).toHaveCount(0)
+    expect(await page.locator('body').evaluate((node) => node.scrollWidth)).toBeLessThanOrEqual(390)
+    await page.evaluate(() => window.scrollTo(0, 0))
+    await capture('matching-source-mobile')
+    await page.getByRole('button', { name: 'Edit draft' }).click()
+    await page.getByRole('button', { name: 'Save draft' }).click()
+    await expect(page.getByText('Version 2 · record revision 3')).toBeVisible()
+    await page.reload()
+    await expect(page.getByRole('button', { name: 'Prepare signature record' })).toBeVisible()
+    await expect(page.getByText('Candidate applied', { exact: true })).toHaveCount(0)
+    await page.getByRole('checkbox', { name: 'Apply title' }).check()
+    await expect(page.getByText(/Selected values already match/)).toBeVisible()
+    await expect(page.getByText(/save a new draft version/)).toHaveCount(0)
+    expect(writes).toEqual(['PATCH /api/v1/contracts/' + matching.contract_id + '/draft'])
+  })
 })

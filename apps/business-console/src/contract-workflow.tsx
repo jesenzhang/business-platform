@@ -192,8 +192,16 @@ function CandidateReview({ contract, candidate, job, source, refreshJobs }: {
   const available = (Object.keys(fieldLabels) as Field[]).flatMap((field) => {
     const lines = evidenceFor(candidate, field, source)
     const raw = field === 'title' ? candidate.payload.title : fields?.[field]
-    return lines && raw != null ? [{ field, lines, value: formatField(raw) }] : []
+    const current = contract.fields[field]
+    // Both APIs return canonical dates and decimal strings. Compare values, never formatted placeholders.
+    const matches = field === 'amount'
+      ? !!contract.fields.amount && object(raw)?.currency === contract.fields.amount.currency
+        && object(raw)?.value === contract.fields.amount.value
+      : raw === current
+    return lines && raw != null ? [{ field, lines, value: formatField(raw), matches }] : []
   })
+  const unchanged = selected.length > 0 && selected.every((field) =>
+    available.some((entry) => entry.field === field && entry.matches))
   const appliedToCurrentVersion = applied || contract.candidate?.candidate_id === candidate.candidate_id
   const canPrepare = !appliedToCurrentVersion && job.contract_run?.review_decision === 'accepted' && job.contract_run.apply_eligible
   const canReview = job.status === 'waiting_for_review' && !review.data && job.contract_run?.review_decision === null
@@ -213,7 +221,12 @@ function CandidateReview({ contract, candidate, job, source, refreshJobs }: {
     </HStack>}
     {review.error && <ErrorState error={review.error} />}
     {appliedToCurrentVersion && <Banner status="success" title="Candidate applied" />}
-    {canPrepare && <ApprovalAction action="apply" record={contract} disabled={!selected.length}
+    {canPrepare && unchanged && <Text type="supporting" role="status">
+      Selected values already match the official fields. No application is needed.
+      {contract.source?.revision_id !== source.revision_id &&
+        ' To record the linked source, review it first, then use Edit draft to save a new draft version.'}
+    </Text>}
+    {canPrepare && <ApprovalAction action="apply" record={contract} disabled={!selected.length || unchanged}
       prepare={(commandKey) => prepareApply(contract.contract_id, {
         job_id: job.job_id, candidate_id: candidate.candidate_id, candidate_version: candidate.version,
         selected_fields: [...selected].sort(),
