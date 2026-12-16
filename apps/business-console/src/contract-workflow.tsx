@@ -165,7 +165,12 @@ function CandidatePanel({ record, job, source, refreshJobs }: {
     retry: false,
   })
   if (query.isPending) return <Loading />
-  if (query.isError) return <ErrorState error={query.error} />
+  if (query.isError) return <VStack gap={2}>
+    <Banner status="error" title="Couldn’t load the candidate." description={query.error.message} />
+    <Text type="supporting">Reloading reads the existing candidate without running extraction again.</Text>
+    <Button label="Reload candidate" variant="secondary" isLoading={query.isFetching}
+      isDisabled={query.isFetching} onClick={() => { void query.refetch() }} />
+  </VStack>
   if (query.data.content_revision !== source.content_revision) return <Text>The candidate belongs to a different document revision.</Text>
   return <CandidateReview key={`${query.data.candidate_id}:${query.data.version}`} contract={record}
     candidate={query.data} job={job} source={source} refreshJobs={refreshJobs} />
