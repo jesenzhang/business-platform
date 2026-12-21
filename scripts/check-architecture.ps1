@@ -160,6 +160,9 @@ $workspaceMetadata = cargo metadata --format-version 1 --no-deps --locked | Conv
 if ($LASTEXITCODE -ne 0) {
     throw "Cargo metadata failed while validating generic crate dependencies"
 }
+. (Join-Path $PSScriptRoot "check-plan-0018-fitness.ps1")
+Invoke-Plan0018Fitness $root $workspaceMetadata
+& (Join-Path $PSScriptRoot "test-plan-0018-fitness.ps1")
 foreach ($packageName in $genericDependencyAllowlist.Keys) {
     $package = @($workspaceMetadata.packages | Where-Object { $_.name -eq $packageName }) | Select-Object -First 1
     if ($null -eq $package) {

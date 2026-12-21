@@ -654,6 +654,8 @@ async fn verify_listings(cx: &Contract, ports: &IdentityContractPorts) -> Result
         "membership listing must surface the global user status",
     )?;
 
+    verify_membership_pages(ports, tenant, &seen).await?;
+
     let detail = ports
         .query
         .get_tenant_user(tenant, joined[2].0)
@@ -921,4 +923,36 @@ async fn verify_actor_validation(
         .await
         .map_err(|error| format!("post-check disable with UUID actor: {error:?}"))?;
     Ok(())
+}
+
+async fn verify_membership_pages(
+    ports: &IdentityContractPorts,
+    tenant: Uuid,
+    expected_users: &[Uuid],
+) -> Result<(), String> {
+    let (first, cursor) = ports
+        .query
+        .list_memberships(tenant, 2, None)
+        .await
+        .map_err(|error| format!("membership first page: {error}"))?;
+    let cursor = cursor.ok_or("full membership page must yield a cursor")?;
+    let (last, end) = ports
+        .query
+        .list_memberships(tenant, 2, Some(cursor))
+        .await
+        .map_err(|error| format!("membership next page: {error}"))?;
+    check(
+        first.len() == 2 && last.len() == 1 && end.is_none(),
+        "membership cursor must end after three users",
+    )?;
+    let mut users: Vec<_> = first
+        .iter()
+        .chain(&last)
+        .map(|row| row.membership.user_id())
+        .collect();
+    users.sort_unstable();
+    check(
+        users == expected_users,
+        "membership pages must cover the tenant exactly once",
+    )
 }
