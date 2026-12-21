@@ -1,18 +1,19 @@
 # PLAN-0018 — sqlx 0.9 迁移（关闭 RUSTSEC-2026-0459 风险接受）
 
 > 文档 ID：PLAN-0018
+> 2026-12-21 补充：[动态 SQL 清单及测试映射](../../reviews/2026-12-05-plan0018-fitness-and-sql-inventory.md)和具名静态门禁已补入。历史性能对照与独立复核见[收尾记录](../../reports/2026-12-21-MAINLINE-CLOSURE.md)，归档条件仍按原计划执行。
 > 版本：0.1（评审稿）
 > 状态：**Integrated / 归档 BLOCKED**。实现于 2026-11-20 合入 `main` @ `400c467`（PR #21），[CI run 44689562232](https://github.com/jesenzhang/business-platform/actions/runs/44689562232) 10/10 全绿，`RUSTSEC-2026-0459` 风险接受已关闭。2026-12-04 的[独立归档审查](../../reports/2026-12-04-S0-MAINLINE-BASELINE.md#plan-0018-独立归档审查)要求补齐 §5/§7 具名门禁、逐处测试映射与 §6 性能证据或明确延期接受。下列内容保留为执行前基线。
 > 日期：2026-11-20
 > 责任：Platform / Persistence Owners；协同：Security、CI Owner、Document Management、Identity/Organization/Policy 各持久化 Owner
 > 计划基线：`main` @ `0f56fbe`（[CI run 44482205617](https://github.com/jesenzhang/business-platform/actions/runs/44482205617) 10/10 全绿）
 > 权威输入（冲突时按 `AGENTS.md` §1）：`PERSISTENCE_QUERY_AND_MULTI_DATABASE_ARCHITECTURE.md`、`SERVER_BACKEND_ARCHITECTURE.md`、`DATA_OWNERSHIP_AND_CONSISTENCY.md`、`RUST_CODING_STANDARD.md`、`QUERY_MODEL_AND_DATABASE_ADAPTER_STANDARD.md`、`ARCHITECTURE_FITNESS_FUNCTIONS.md`、`DOCUMENT_MANAGEMENT.md`、`.cargo/audit.toml`
-> 关联：[CI 恢复与计划状态报告](../reports/2026-11-19-P0-CI-RESTORATION-AND-PLAN-STATUS.md)、[依赖修复说明](../operations/CI_44310190041_RUSTSEC_DEPENDENCY_REMEDIATION.md)、PLAN-0017（合同切片，独立推进）、PLAN-0014（R2 对齐，独立推进）
+> 关联：[CI 恢复与计划状态报告](../../reports/2026-11-19-P0-CI-RESTORATION-AND-PLAN-STATUS.md)、[依赖修复说明](../../operations/CI_44310190041_RUSTSEC_DEPENDENCY_REMEDIATION.md)、PLAN-0017（合同切片，独立推进）、PLAN-0014（R2 对齐，独立推进）
 > 编号说明：0018 未占用；0016 已归档（Astryx），0017 为合同切片计划。
 
 ## 1. 目标与关闭条件
 
-把工作区从 `sqlx 0.8.6` 迁移到 `sqlx 0.9.1`，将 `libsqlite3-sys` 提升到 `>= 0.39.0`，并在**同一个 PR** 中删除 `.cargo/audit.toml` 的 `RUSTSEC-2026-0459` ignore，从而关闭 [风险接受](../operations/CI_44310190041_RUSTSEC_DEPENDENCY_REMEDIATION.md) 第 1 项。
+把工作区从 `sqlx 0.8.6` 迁移到 `sqlx 0.9.1`，将 `libsqlite3-sys` 提升到 `>= 0.39.0`，并在**同一个 PR** 中删除 `.cargo/audit.toml` 的 `RUSTSEC-2026-0459` ignore，从而关闭 [风险接受](../../operations/CI_44310190041_RUSTSEC_DEPENDENCY_REMEDIATION.md) 第 1 项。
 
 关闭条件（全部满足才算关闭）：
 

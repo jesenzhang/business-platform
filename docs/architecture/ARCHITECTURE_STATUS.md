@@ -1,7 +1,9 @@
 # 架构实施状态
 
 > 文档类型：Living Document
-> 最后更新：2026-12-09
+> 最后更新：2026-12-21
+> [平台基础设施清单与实现边界](../reports/2026-12-21-PLATFORM-CAPABILITY-STATUS.md) · [主干收尾、验证及历史分支处置](../reports/2026-12-21-MAINLINE-CLOSURE.md)
+> 本次收尾统一文档处理的审计归属、取消与恢复事务，收紧 AI 结果检查，补齐合同交互回归与 SQLx 架构检查。现有业务所有权、生产部署单元和迁移历史不变。
 > 当前交付基线（2026-12-09）：PLAN-0017 经 PR #29 合入 `origin/main`，提交为 `e9b85de0534baf1052c809fcc33f249dcb9ab7de`。 [主干 CI 48257746730](https://github.com/jesenzhang/business-platform/actions/runs/48257746730) [S6 验收记录](../reports/2026-12-08-PLAN-0017-S6-ACCEPTANCE.md)
 > 历史 S0 核验基线（2026-12-04）：`00c0ab53f2d4439a67bc86d998de5f5541262124` 的主干 CI 十项全部通过。 [主干 CI 47255857911](https://github.com/jesenzhang/business-platform/actions/runs/47255857911) [S0 事实基线与分支处置](../reports/2026-12-04-S0-MAINLINE-BASELINE.md)
 > 当前计划：PLAN-0017 Integrated / Archived，PR #29 已合入。PLAN-0014 并行 Active / Review-first，R2 BLOCKED。PLAN-0006 Revision 1 Proposed / BLOCKED。

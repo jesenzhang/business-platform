@@ -24,6 +24,8 @@ plans/
 
 ## 当前计划与顺序
 
+2026-12-21 更新见[主干收尾记录](../reports/2026-12-21-MAINLINE-CLOSURE.md)及[平台能力清单](../reports/2026-12-21-PLATFORM-CAPABILITY-STATUS.md)。清理旧分支不改变计划的准入或独立验收条件。
+
 1. [PLAN-0014 Reference Conformance and R2 Module Readiness](current/PLAN-0014-reference-conformance-and-r2-module-readiness.md)：**Active / Review-first / R2 BLOCKED**。按固定主干逐项甄别和验证安全与正确性成果。PR #20 保留作历史证据。[S0 分支处置](../reports/2026-12-04-S0-MAINLINE-BASELINE.md#分支与-pr-处置)
 2. [PLAN-0006 Enterprise AI Workspace Foundation](current/PLAN-0006-enterprise-ai-workspace-foundation.md)：Proposed / Revision 1 / BLOCKED。PLAN-0013 和首个 Contract 真实切片已集成。待独立激活评审后，交付 Workspace/Turn/AgentRun、Compiled Tool Catalog、Capability、Observation 和只读业务助手。
 3. 后续依次考虑 Knowledge/Evidence Projection、Analytics/Semantic Runtime、Approval/Finance/Legal 跨上下文切片；Platform Module Runtime、Marketplace、动态插件、Generated App Sandbox 不作为近期优先项。
