@@ -3,6 +3,8 @@
 > 整改候选，归档仍 **BLOCKED**。日期 2026-12-05。
 > 迁移合并 `400c467b203ce6fdc30365ac14d6e0d389a16898`。整改基线 `00c0ab53f2d4439a67bc86d998de5f5541262124`。
 
+> 2026-12-21 补充记录。下文保留 12 月 5 日候选的原始状态。后续已在 [#32 合并后的主干验证工作区与真实基础设施](https://github.com/jesenzhang/business-platform/actions/runs/50774257433)，并补录[同机性能比较和事务提交复测](../reports/2026-12-21-MAINLINE-CLOSURE.md)。这些结果不回填历史 SHA 的执行状态，也不替代逐项覆盖与独立归档复核。
+
 ## 证据范围
 
 迁移合并树包含 64 处 `AssertSqlSafe` 和 2 处静态字符串类型适配。下表按合并树的代码位置登记输入来源、对应测试或缺口。合并 CI 的 `headSha` 已核对，10 项全部成功。测试引用表示可从固定代码追踪的路径。该次执行没有采集语句级覆盖率。 [合并 CI 44689562232](https://github.com/jesenzhang/business-platform/actions/runs/44689562232)
