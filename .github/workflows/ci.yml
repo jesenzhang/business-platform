@@ -307,12 +307,26 @@ jobs:
           CONTRACT_OUTBOX_TEST_TLS_CA="$work/tls/ca.crt" \
           CONTRACT_OUTBOX_TEST_STORAGE="$work/objects" \
             cargo test --locked -p business-worker --test contract_outbox real_contract_outbox_production_tls_requires_scoped_jetstream_permissions -- --include-ignored --nocapture
+      - name: Verify recovery and cancellation on dedicated databases
+        run: |
+          set -euo pipefail
+          for db in bp_request_disposable bp_repair_disposable bp_cancel_disposable bp_fault_disposable; do
+            PGPASSWORD=postgres createdb -h 127.0.0.1 -U postgres "$db"
+            DATABASE_URL="postgres://postgres:postgres@127.0.0.1:5432/$db" cargo run --locked -p migration -- --backend postgres up
+          done
+          BP_PROCESSING_TEST_DATABASE_URL=postgres://postgres:postgres@127.0.0.1:5432/bp_request_disposable \
+            cargo test --locked -p document-processing-postgres --test ai_task_identity -- --include-ignored
+          BP_PROCESSING_TEST_DATABASE_URL=postgres://postgres:postgres@127.0.0.1:5432/bp_repair_disposable \
+            cargo test --locked -p governance-worker --test postgres_ai_completion_repair -- --include-ignored
+          BP_PROCESSING_TEST_DATABASE_URL=postgres://postgres:postgres@127.0.0.1:5432/bp_cancel_disposable \
+            cargo test --locked -p ai-worker observed_cancellation_during_read_prevents_first_extraction -- --include-ignored
       - name: Run real infrastructure and E2E tests
         run: |
           cargo test -p document-sqlite --all-features
           cargo test -p document-processing --all-features
           cargo test -p document-processing-sqlite --all-features --tests
-          cargo test -p document-processing-postgres --test contracts --all-features -- --include-ignored --test-threads=1
+          BP_PROCESSING_TEST_DATABASE_URL=postgres://postgres:postgres@127.0.0.1:5432/bp_fault_disposable \
+            cargo test -p document-processing-postgres --test contracts --all-features -- --include-ignored --test-threads=1
           cargo test -p document-persistence-contracts --all-features
           cargo test -p document-postgres --test query_contracts --all-features -- --include-ignored --test-threads=1
           cargo test -p identity-authorization-contracts --all-features
@@ -449,6 +463,22 @@ jobs:
               grep -F '<div id="root"></div>' <<< "$page"
               ;;
           esac
+      - name: Start, verify and restart the local development stack
+        if: matrix.image == 'rust-runtime'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          docker tag $env:RELEASE_IMAGE_ID bp-dev-runtime:local
+          if ($LASTEXITCODE) { throw 'Could not tag the tested runtime' }
+          try {
+            ./scripts/dev-infra.ps1 -Action Up -NoBuild
+            ./scripts/dev-infra.ps1 -Action Down
+            ./scripts/dev-infra.ps1 -Action Up -NoBuild
+            ./scripts/dev-infra.ps1 -Action Reset -ConfirmReset -NoBuild
+          } finally {
+            docker compose -p business-platform-dev -f deploy/docker-compose.yml down --volumes
+            if ($LASTEXITCODE) { throw 'Development stack cleanup failed' }
+          }
       - name: Verify the standalone API fails closed without production OIDC
         if: matrix.image == 'business-api'
         run: |

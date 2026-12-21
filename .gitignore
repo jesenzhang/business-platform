@@ -2,6 +2,10 @@
 /target/
 **/target/
 
+# Project-local worktrees, test evidence and recovery archives
+/.local/
+/.scratch/
+
 # Generated documentation
 /doc/
 
