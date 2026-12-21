@@ -1,11 +1,12 @@
-use chrono::Utc;
+use chrono::{Duration, Utc};
 use document_processing::ports::{
-    CompleteAiTaskCommand, ExecutionFence, FinalizeReviewCommand, ProcessingExecutionUnitOfWork,
-    ProcessingJobClaimPort, ProcessingJobCommandPort, ProcessingJobQuery, TextArtifactReference,
+    ClassifiedProcessingFailure, CompleteAiTaskCommand, ExecutionFence, FinalizeReviewCommand,
+    ProcessingExecutionUnitOfWork, ProcessingFailureDisposition, ProcessingJobClaimPort,
+    ProcessingJobCommandPort, ProcessingJobQuery, ProcessingRepositoryError, TextArtifactReference,
 };
 use document_processing::{
     CandidateReview, DeterministicLocalExtractor, DocumentFieldExtractor, ExtractionRequest,
-    ProcessingJob, ProcessingStepKind, ReviewDecision,
+    ProcessingJob, ProcessingJobStatus, ProcessingStepKind, ReviewDecision,
 };
 use document_processing_sqlite::{run_migrations, SqliteProcessingStore};
 use sqlx::sqlite::SqlitePoolOptions;
@@ -46,8 +47,14 @@ async fn setup() -> (sqlx::SqlitePool, Uuid, Uuid, Uuid) {
 }
 
 #[tokio::test]
-#[allow(clippy::too_many_lines)]
 async fn revision_one_uow_commits_fixed_pipeline_and_review_atomically() {
+    for (same, decision) in document_processing_contracts::review_cases() {
+        check_review(same, decision).await;
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+async fn check_review(same: bool, decision: ReviewDecision) {
     let (pool, tenant, document, user) = setup().await;
     let store = SqliteProcessingStore::new(pool.clone());
     let job = ProcessingJob::queue(
@@ -62,6 +69,9 @@ async fn revision_one_uow_commits_fixed_pipeline_and_review_atomically() {
     .unwrap_or_else(|_| unreachable!())
     .with_correlation_id(Some("req-revision1-0001".to_string()));
     store.create(&job).await.unwrap_or_else(|_| unreachable!());
+    // Replaying the original request must not duplicate its audit fact.
+    let replay = store.create(&job).await.unwrap_or_else(|_| unreachable!());
+    assert_eq!(replay.id(), job.id());
     let claimed = ProcessingJobClaimPort::claim_next(&store, "business-test", Utc::now(), 60)
         .await
         .unwrap_or_else(|_| unreachable!())
@@ -208,9 +218,10 @@ async fn revision_one_uow_commits_fixed_pipeline_and_review_atomically() {
         id: Uuid::now_v7(),
         tenant_id: tenant,
         candidate_id: candidate.id(),
-        reviewer_id: user,
-        decision: ReviewDecision::Accepted,
-        patch: None,
+        reviewer_id: if same { user } else { Uuid::now_v7() },
+        decision,
+        patch: (decision == ReviewDecision::Edited)
+            .then(|| serde_json::json!({"title": "Edited title"})),
         comment: None,
         candidate_version: candidate.version(),
         created_at: Utc::now(),
@@ -286,7 +297,11 @@ async fn revision_one_uow_commits_fixed_pipeline_and_review_atomically() {
     let created = if first.replayed { second } else { first };
     assert_eq!(
         created.job.status(),
-        document_processing::ProcessingJobStatus::Succeeded
+        if decision == ReviewDecision::Rejected {
+            ProcessingJobStatus::Rejected
+        } else {
+            ProcessingJobStatus::Succeeded
+        }
     );
     let review_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM document_extraction_reviews WHERE tenant_id = ?1 AND candidate_id = ?2",
@@ -305,7 +320,7 @@ async fn revision_one_uow_commits_fixed_pipeline_and_review_atomically() {
     .await
     .unwrap_or_else(|_| unreachable!());
     let outbox_count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM outbox_events WHERE tenant_id = ?1 AND aggregate_id = ?2 AND event_type = 'document.processing.succeeded.v1'",
+        "SELECT COUNT(*) FROM outbox_events WHERE tenant_id = ?1 AND aggregate_id = ?2 AND event_type IN ('document.processing.succeeded.v1', 'document.processing.failed.v1')",
     )
     .bind(tenant.to_string())
     .bind(job.id().to_string())
@@ -315,6 +330,23 @@ async fn revision_one_uow_commits_fixed_pipeline_and_review_atomically() {
     assert_eq!(review_count, 1);
     assert_eq!(audit_count, 1);
     assert_eq!(outbox_count, 1);
+    let actors: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT action, actor_type, actor_id FROM audit_events
+         WHERE tenant_id = ?1 AND resource_type = 'processing_job' AND resource_id = ?2
+           AND action IN ('document_processing.requested', 'document_processing.candidate_waiting_for_review', 'document_processing.review_finalized')
+         ORDER BY stream_sequence",
+    )
+    .bind(tenant.to_string())
+    .bind(job.id().to_string())
+    .fetch_all(&pool)
+    .await
+    .unwrap_or_else(|_| unreachable!());
+    document_processing_contracts::assert_review_actors(
+        &actors,
+        user,
+        audit::AuditActor::worker(tenant, &validation_fence.worker_id).actor_id,
+        review.reviewer_id,
+    );
     let conflict = store
         .finalize_review(
             FinalizeReviewCommand {
@@ -387,4 +419,455 @@ async fn revision_one_uow_commits_fixed_pipeline_and_review_atomically() {
         cancel_replay.status(),
         document_processing::ProcessingJobStatus::Cancelled
     );
+}
+
+#[derive(Clone, Copy)]
+enum CancelBoundary {
+    CompleteStep,
+    RetryStep,
+    CancelledDisposition,
+    Release,
+    LegacyRelease,
+    Reclaim,
+    LegacyReclaim,
+}
+
+async fn finish_cancellation(
+    store: &SqliteProcessingStore,
+    job: &ProcessingJob,
+    fence: &ExecutionFence,
+    boundary: CancelBoundary,
+) -> Result<(), ProcessingRepositoryError> {
+    let tenant = job.tenant_id();
+    let job_id = job.id();
+    let now = Utc::now();
+    match boundary {
+        CancelBoundary::CompleteStep => {
+            store
+                .complete_step(
+                    tenant,
+                    job_id,
+                    ProcessingStepKind::ValidateSource,
+                    None,
+                    fence,
+                    now,
+                )
+                .await?;
+        }
+        CancelBoundary::RetryStep | CancelBoundary::CancelledDisposition => {
+            let disposition = match boundary {
+                CancelBoundary::RetryStep => ProcessingFailureDisposition::Retry {
+                    backoff: Duration::seconds(1),
+                },
+                _ => ProcessingFailureDisposition::Cancelled,
+            };
+            store
+                .retry_or_fail_step(
+                    tenant,
+                    job_id,
+                    ProcessingStepKind::ValidateSource,
+                    ClassifiedProcessingFailure {
+                        disposition,
+                        code: "test_cancel".to_owned(),
+                        message: None,
+                    },
+                    fence,
+                    now,
+                )
+                .await?;
+        }
+        CancelBoundary::Release => store.release_job(tenant, job_id, fence, now).await?,
+        CancelBoundary::LegacyRelease => {
+            ProcessingJobClaimPort::release(
+                store,
+                job_id,
+                &fence.worker_id,
+                &fence.lease_token,
+                fence.fence_version,
+                now,
+            )
+            .await?;
+        }
+        CancelBoundary::LegacyReclaim => {
+            ProcessingJobClaimPort::reclaim_expired(store, now + Duration::seconds(120)).await?;
+        }
+        CancelBoundary::Reclaim => {
+            store
+                .reclaim_expired_jobs(now + Duration::seconds(120))
+                .await?;
+        }
+    }
+    Ok(())
+}
+
+async fn cancellation_evidence(
+    pool: &sqlx::SqlitePool,
+    job: &ProcessingJob,
+) -> Result<(i64, i64, i64, i64), sqlx::Error> {
+    let (requested, recorded): (i64, i64) = sqlx::query_as(
+        "SELECT COUNT(*) FILTER (WHERE action = 'processing_cancel_requested'),
+                COUNT(*) FILTER (WHERE action = 'processing_cancelled')
+         FROM document_processing_audit_events WHERE tenant_id = $1 AND job_id = $2",
+    )
+    .bind(job.tenant_id().to_string())
+    .bind(job.id().to_string())
+    .fetch_one(pool)
+    .await?;
+    let (cancelled, retried): (i64, i64) = sqlx::query_as(
+        "SELECT COUNT(*) FILTER (WHERE event_type = 'document.processing.cancelled.v1'),
+                COUNT(*) FILTER (WHERE event_type = 'document.processing.retry-scheduled.v1')
+         FROM outbox_events WHERE tenant_id = $1 AND aggregate_id = $2",
+    )
+    .bind(job.tenant_id().to_string())
+    .bind(job.id().to_string())
+    .fetch_one(pool)
+    .await?;
+    Ok((requested, recorded, cancelled, retried))
+}
+
+#[derive(Debug, PartialEq, Eq, sqlx::FromRow)]
+struct CancellationAudit {
+    action: String,
+    result: String,
+    actor_type: String,
+    actor_id: String,
+}
+
+impl CancellationAudit {
+    fn requested_by(requester: Uuid) -> Self {
+        Self {
+            action: "document_processing.processing_cancel_requested".to_owned(),
+            result: "succeeded".to_owned(),
+            actor_type: "user".to_owned(),
+            actor_id: requester.to_string(),
+        }
+    }
+
+    fn cancelled_by_user(requester: Uuid) -> Self {
+        Self {
+            action: "document_processing.processing_cancelled".to_owned(),
+            result: "cancelled".to_owned(),
+            actor_type: "user".to_owned(),
+            actor_id: requester.to_string(),
+        }
+    }
+
+    fn cancelled_by_system() -> Self {
+        Self {
+            action: "document_processing.processing_cancelled".to_owned(),
+            result: "cancelled".to_owned(),
+            actor_type: "system".to_owned(),
+            actor_id: "875b8ca9-1aea-488f-81fa-af7364f7e86f".to_owned(),
+        }
+    }
+}
+
+async fn audit_cancellation_result(
+    pool: &sqlx::SqlitePool,
+    job: &ProcessingJob,
+) -> Result<Vec<CancellationAudit>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT action, result, actor_type, actor_id FROM audit_events
+         WHERE tenant_id = $1 AND resource_type = 'processing_job' AND resource_id = $2
+           AND action IN ('document_processing.processing_cancel_requested',
+                          'document_processing.processing_cancelled')
+         ORDER BY stream_sequence",
+    )
+    .bind(job.tenant_id().to_string())
+    .bind(job.id().to_string())
+    .fetch_all(pool)
+    .await
+}
+
+async fn start_cancellable_job(
+    store: &SqliteProcessingStore,
+    tenant: Uuid,
+    document: Uuid,
+    user: Uuid,
+) -> Result<(ProcessingJob, ExecutionFence), Box<dyn std::error::Error>> {
+    let now = Utc::now();
+    let job = ProcessingJob::queue(
+        tenant,
+        document,
+        1,
+        format!("cancel-fact-{}", Uuid::now_v7()),
+        user,
+        3,
+        now - Duration::days(1),
+    )?;
+    store.create(&job).await?;
+    let claimed = store
+        .claim_next("cancel-fact-worker", now, 60)
+        .await?
+        .ok_or_else(|| std::io::Error::other("fixture must be claimable"))?;
+    assert_eq!(claimed.job.id(), job.id());
+    let fence = ExecutionFence::new(
+        "cancel-fact-worker",
+        claimed.lease_token,
+        claimed.fence_version,
+    );
+    store
+        .start_step(
+            tenant,
+            job.id(),
+            ProcessingStepKind::ValidateSource,
+            &fence,
+            now,
+        )
+        .await?;
+    Ok((job, fence))
+}
+
+async fn request_cancellation(
+    pool: &sqlx::SqlitePool,
+    store: &SqliteProcessingStore,
+    job: &ProcessingJob,
+    fence: &ExecutionFence,
+    user: Uuid,
+) -> Result<(), Box<dyn std::error::Error>> {
+    for _ in 0..2 {
+        let pending = store
+            .cancel_processing(job.tenant_id(), job.id(), user, Utc::now())
+            .await?;
+        assert_eq!(pending.status(), ProcessingJobStatus::Running);
+        assert!(pending.cancel_requested_at().is_some());
+    }
+    assert_eq!(cancellation_evidence(pool, job).await?, (1, 0, 0, 0));
+    assert_eq!(
+        audit_cancellation_result(pool, job).await?,
+        [CancellationAudit::requested_by(user)],
+    );
+    let stale = ExecutionFence::new(&fence.worker_id, "stale-token", fence.fence_version);
+    assert!(matches!(
+        finish_cancellation(store, job, &stale, CancelBoundary::CompleteStep).await,
+        Err(ProcessingRepositoryError::LeaseLost)
+    ));
+    assert_eq!(cancellation_evidence(pool, job).await?, (1, 0, 0, 0));
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancellation_records_one_fact_at_each_running_boundary(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (pool, tenant, document, user) = setup().await;
+    let store = SqliteProcessingStore::new(pool.clone());
+    let requester = Uuid::now_v7();
+    for boundary in [
+        CancelBoundary::CompleteStep,
+        CancelBoundary::RetryStep,
+        CancelBoundary::CancelledDisposition,
+        CancelBoundary::Release,
+        CancelBoundary::LegacyRelease,
+        CancelBoundary::Reclaim,
+        CancelBoundary::LegacyReclaim,
+    ] {
+        let (job, fence) = start_cancellable_job(&store, tenant, document, user).await?;
+        request_cancellation(&pool, &store, &job, &fence, requester).await?;
+        finish_cancellation(&store, &job, &fence, boundary).await?;
+        let terminal = store
+            .cancel_processing(tenant, job.id(), user, Utc::now())
+            .await?;
+        assert_eq!(terminal.status(), ProcessingJobStatus::Cancelled);
+        assert!(matches!(
+            finish_cancellation(&store, &job, &fence, CancelBoundary::CompleteStep).await,
+            Err(ProcessingRepositoryError::LeaseLost)
+        ));
+        assert_eq!(cancellation_evidence(&pool, &job).await?, (1, 1, 1, 0));
+        assert_eq!(
+            audit_cancellation_result(&pool, &job).await?,
+            [
+                CancellationAudit::requested_by(requester),
+                CancellationAudit::cancelled_by_system(),
+            ],
+        );
+    }
+
+    Ok(())
+}
+
+async fn start_cancellable_ai_task(
+    store: &SqliteProcessingStore,
+    tenant: Uuid,
+    document: Uuid,
+    user: Uuid,
+) -> Result<(ProcessingJob, Uuid, ExecutionFence), Box<dyn std::error::Error>> {
+    let (job, business_fence) = start_cancellable_job(store, tenant, document, user).await?;
+    store
+        .complete_step(
+            tenant,
+            job.id(),
+            ProcessingStepKind::ValidateSource,
+            None,
+            &business_fence,
+            Utc::now(),
+        )
+        .await?;
+    store
+        .start_step(
+            tenant,
+            job.id(),
+            ProcessingStepKind::DetectType,
+            &business_fence,
+            Utc::now(),
+        )
+        .await?;
+    store
+        .complete_step(
+            tenant,
+            job.id(),
+            ProcessingStepKind::DetectType,
+            None,
+            &business_fence,
+            Utc::now(),
+        )
+        .await?;
+    store
+        .start_step(
+            tenant,
+            job.id(),
+            ProcessingStepKind::ExtractText,
+            &business_fence,
+            Utc::now(),
+        )
+        .await?;
+    let task = store
+        .enqueue_ai_and_wait(
+            tenant,
+            job.id(),
+            TextArtifactReference {
+                key: format!(
+                    "tenants/{tenant}/processing-jobs/{}/artifacts/text/hash.txt",
+                    job.id()
+                ),
+                content_hash: "hash".to_owned(),
+                content_revision: 1,
+                byte_count: 10,
+                line_count: 1,
+                character_count: 10,
+            },
+            &business_fence,
+            Utc::now(),
+        )
+        .await?;
+    let claimed = store
+        .claim_next_ai_task("cancel-fact-ai-worker", Utc::now(), 60)
+        .await?
+        .ok_or_else(|| std::io::Error::other("AI task fixture must be claimable"))?;
+    assert_eq!(claimed.id, task.id);
+    let fence = ExecutionFence::new(
+        "cancel-fact-ai-worker",
+        claimed
+            .lease_token
+            .ok_or_else(|| std::io::Error::other("AI lease must have a token"))?,
+        claimed.fence_version,
+    );
+    Ok((job, task.id, fence))
+}
+
+#[tokio::test]
+async fn cancellation_records_one_fact_at_each_ai_boundary(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (pool, tenant, document, user) = setup().await;
+    let store = SqliteProcessingStore::new(pool.clone());
+    let requester = Uuid::now_v7();
+    for requested in [true, false] {
+        let (job, task_id, fence) =
+            start_cancellable_ai_task(&store, tenant, document, user).await?;
+        let failure = ClassifiedProcessingFailure {
+            disposition: ProcessingFailureDisposition::Cancelled,
+            code: "test_cancel".to_owned(),
+            message: None,
+        };
+        if requested {
+            let cancelled = store
+                .cancel_processing(tenant, job.id(), requester, Utc::now())
+                .await?;
+            assert_eq!(cancelled.status(), ProcessingJobStatus::Cancelled);
+        } else {
+            let task = store
+                .fail_ai_task(
+                    tenant,
+                    job.id(),
+                    task_id,
+                    failure.clone(),
+                    &fence,
+                    Utc::now(),
+                )
+                .await?;
+            assert_eq!(task.status, "cancelled");
+            assert!(
+                task.lease_owner.is_none()
+                    && task.lease_token.is_none()
+                    && task.lease_expires_at.is_none()
+            );
+        }
+        assert!(matches!(
+            store
+                .fail_ai_task(tenant, job.id(), task_id, failure, &fence, Utc::now())
+                .await,
+            Err(ProcessingRepositoryError::LeaseLost)
+        ));
+        let replay = store
+            .cancel_processing(tenant, job.id(), user, Utc::now())
+            .await?;
+        assert_eq!(replay.status(), ProcessingJobStatus::Cancelled);
+        assert_eq!(
+            cancellation_evidence(&pool, &job).await?,
+            (i64::from(requested), 1, 1, 0)
+        );
+        let audit = audit_cancellation_result(&pool, &job).await?;
+        if requested {
+            assert_eq!(
+                audit,
+                [
+                    CancellationAudit::requested_by(requester),
+                    CancellationAudit::cancelled_by_user(requester),
+                ],
+            );
+        } else {
+            assert_eq!(audit, [CancellationAudit::cancelled_by_system()]);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancellation_fact_failure_rolls_back_and_allows_same_fence_retry(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (pool, tenant, document, user) = setup().await;
+    let store = SqliteProcessingStore::new(pool.clone());
+    let (job, fence) = start_cancellable_job(&store, tenant, document, user).await?;
+    let pending = store
+        .cancel_processing(tenant, job.id(), user, Utc::now())
+        .await?;
+    pool.execute(
+        "CREATE TRIGGER reject_cancel_fact BEFORE INSERT ON audit_events
+         WHEN NEW.action = 'document_processing.processing_cancelled'
+         BEGIN SELECT RAISE(ABORT, 'fixture cancellation audit failure'); END",
+    )
+    .await?;
+    assert!(
+        finish_cancellation(&store, &job, &fence, CancelBoundary::Release)
+            .await
+            .is_err()
+    );
+    let unchanged = store
+        .load(tenant, job.id())
+        .await?
+        .ok_or_else(|| std::io::Error::other("pending cancellation must survive rollback"))?;
+    assert_eq!(unchanged.status(), ProcessingJobStatus::Running);
+    assert_eq!(unchanged.aggregate_version(), pending.aggregate_version());
+    assert_eq!(
+        unchanged.cancel_requested_at(),
+        pending.cancel_requested_at()
+    );
+    assert_eq!(cancellation_evidence(&pool, &job).await?, (1, 0, 0, 0));
+    assert_eq!(
+        audit_cancellation_result(&pool, &job).await?,
+        [CancellationAudit::requested_by(user)],
+    );
+    pool.execute("DROP TRIGGER reject_cancel_fact").await?;
+    finish_cancellation(&store, &job, &fence, CancelBoundary::Release).await?;
+    assert_eq!(cancellation_evidence(&pool, &job).await?, (1, 1, 1, 0));
+    Ok(())
 }

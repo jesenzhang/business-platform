@@ -1,6 +1,8 @@
 #![allow(clippy::expect_used)]
 
 mod harness;
+#[path = "contract_http/process_replay.rs"]
+mod process_replay;
 
 use axum::{
     body::Body,
@@ -592,7 +594,37 @@ async fn exercise_contract_http(app: TestApp, mode: WorkerMode) {
         .await;
         assert_eq!(status, StatusCode::OK, "{cancelled}");
         assert_eq!(data(&cancelled)["status"], "cancelled");
+        let (status, replay) = post_as(
+            &app,
+            &format!("/api/v1/processing-jobs/{job}/cancel"),
+            ROOT,
+            json!({}),
+            "close-fixture-job-again",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{replay}");
+        assert_eq!(data(&replay), data(&cancelled));
+        assert_job_audit(&app, job, "processing_cancel_requested", "user").await;
+        assert_job_audit(&app, job, "processing_cancelled", "user").await;
     }
+}
+
+async fn assert_job_audit(app: &TestApp, job: Uuid, action: &str, actor: &str) {
+    let uri = format!(
+        "/api/v1/admin/audit-events?resource_type=processing_job&resource_id={job}&action=document_processing.{action}&actor={actor}&limit=2"
+    );
+    let (status, page) = get_as(app, &uri, ROOT).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    let entries = data(&page)["items"].as_array().expect("audit items");
+    assert_eq!(entries.len(), 1, "{action} by {actor}: {page}");
+    assert_eq!(uuid(&entries[0], "resource_id"), job);
+    assert_eq!(
+        entries[0]["action"],
+        format!("document_processing.{action}")
+    );
+    let (status, hidden) = get_as(app, &uri, READER).await;
+    assert_eq!(status, StatusCode::OK, "{hidden}");
+    assert_eq!(data(&hidden)["items"], json!([]));
 }
 
 async fn check_upload_limits(app: &TestApp, contract: Uuid) {
@@ -908,6 +940,8 @@ async fn approve_and_sign(
     editor: &Value,
 ) {
     let (candidate_id, version) = accept_candidate(app, job).await;
+    assert_job_audit(app, job, "candidate_waiting_for_review", "worker").await;
+    assert_job_audit(app, job, "review_finalized", "user").await;
     let contract_uri = format!("/api/v1/contracts/{contract}");
     let (status, draft) = get_as(app, &contract_uri, ROOT).await;
     assert_eq!(status, StatusCode::OK, "{draft}");
@@ -1333,4 +1367,147 @@ async fn test_document_owner(
         }
         WorkerMode::None => unreachable!("requires a processing worker"),
     }
+}
+
+async fn loopback_api(router: axum::Router) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("isolated API listener");
+    let address = listener.local_addr().expect("listen address");
+    // The test runtime owns and stops the listener task, including on assertion failure.
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.expect("serve API");
+    });
+    format!("http://{address}")
+}
+
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL database via DATABASE_URL; real infrastructure CI runs it"]
+async fn postgres_http_replays_request_across_independent_service_instances() {
+    let app = harness::postgres_app(Some(ROOT)).await;
+    let (contract, document, revision) = managed_job_source(&app).await;
+    let request_uri = format!("/api/v1/documents/{document}/processing-jobs");
+    let peer = harness::postgres_peer(&app).await;
+    let a = loopback_api(app.router.clone()).await;
+    let b = loopback_api(peer).await;
+    assert_ne!(a, b);
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+        .expect("loopback HTTP client");
+    let bearer = token(ROOT, app.tenant, None);
+    let post = |base: &str, path: &str, key: &str, body: Value| {
+        http_fixture_call(
+            client
+                .post(format!("{base}{path}"))
+                .bearer_auth(&bearer)
+                .header("Idempotency-Key", key)
+                .header("X-Request-Id", Uuid::now_v7().to_string())
+                .json(&body),
+        )
+    };
+    let get = |base: &str, path: &str| {
+        http_fixture_call(client.get(format!("{base}{path}")).bearer_auth(&bearer))
+    };
+    let initial = json!({"content_revision": 1});
+    let ((status_a, job_a), (status_b, job_b)) = tokio::join!(
+        post(&a, &request_uri, "original", initial.clone()),
+        post(&b, &request_uri, "original", initial.clone())
+    );
+    assert!(
+        (status_a, status_b) == (StatusCode::CREATED, StatusCode::OK)
+            || (status_a, status_b) == (StatusCode::OK, StatusCode::CREATED),
+        "unexpected create/replay HTTP results: {status_a} {status_b}",
+    );
+    assert_eq!(data(&job_a), data(&job_b));
+    assert_eq!(data(&job_a)["contract_run"]["run_no"], 1);
+    assert_eq!(data(&job_a)["status"], "queued");
+    assert_eq!(uuid(data(&job_a), "revision_id"), revision);
+    let original = uuid(data(&job_a), "job_id");
+
+    let (status, mismatch) =
+        post(&b, &request_uri, "original", json!({"content_revision": 2})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{mismatch}");
+    let (status, jobs) = get(&a, &request_uri).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(data(&jobs), &json!([data(&job_a)]));
+
+    let (status, cancelled) = post(
+        &b,
+        &format!("/api/v1/processing-jobs/{original}/cancel"),
+        "cancel-original",
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{cancelled}");
+    assert_eq!(data(&cancelled)["status"], "cancelled");
+    let (status, next) = post(&a, &request_uri, "explicit-rerun", initial.clone()).await;
+    assert_eq!(status, StatusCode::CREATED, "{next}");
+    assert_eq!(data(&next)["contract_run"]["run_no"], 2);
+    assert_eq!(data(&next)["status"], "queued");
+    assert_ne!(uuid(data(&next), "job_id"), original);
+    let (status, replay) = post(&b, &request_uri, "original", initial).await;
+    assert_eq!(status, StatusCode::OK, "{replay}");
+    assert_eq!(data(&replay), data(&cancelled));
+    let (status, latest) = get(
+        &b,
+        &format!(
+            "/api/v1/contracts/{contract}/documents/{document}/revisions/{revision}/latest-run"
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{latest}");
+    assert_eq!(data(&latest), data(&next));
+    let (status, jobs) = get(&a, &request_uri).await;
+    assert_eq!(status, StatusCode::OK);
+    let jobs = data(&jobs).as_array().expect("public list of two runs");
+    assert_eq!(jobs.len(), 2);
+    assert!(jobs.contains(data(&next)));
+    assert!(jobs.contains(data(&cancelled)));
+}
+
+async fn http_fixture_call(request: reqwest::RequestBuilder) -> (StatusCode, Value) {
+    let response = request.send().await.expect("fixture HTTP transport");
+    let status = response.status();
+    (status, response.json().await.expect("fixture HTTP JSON"))
+}
+
+async fn managed_job_source(app: &TestApp) -> (Uuid, Uuid, Uuid) {
+    grant(
+        app,
+        ROOT,
+        &[
+            "contract.read",
+            "contract.create",
+            "contract.update",
+            "document.read",
+            "document.review",
+        ],
+        "contract-http-replay-editor",
+    )
+    .await;
+    let (status, unit) = post_as(
+        app,
+        "/api/v1/admin/organization-units",
+        ROOT,
+        json!({"unit_type": "company", "name": "Processing replay fixture"}),
+        "contract-http-replay-org",
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{unit}");
+    let contract = create_contract(app, uuid(data(&unit), "unit_id"), "contract-http-replay").await;
+    let (status, source) = upload(app, contract, SAMPLE).await;
+    assert_eq!(status, StatusCode::CREATED, "{source}");
+    let document = uuid(data(&source), "document_id");
+    let revision = uuid(data(&source), "revision_id");
+    let (status, linked) = post_as(
+        app,
+        &format!("/api/v1/contracts/{contract}/document-link"),
+        ROOT,
+        json!({"document_id": document, "revision_id": revision, "content_revision": 1, "expected_version": 1}),
+        "contract-http-replay-link",
+    ).await;
+    assert_eq!(status, StatusCode::OK, "{linked}");
+    (contract, document, revision)
 }

@@ -333,3 +333,184 @@ async fn postgres_contract_processing_sequences_are_durable(
         .is_some());
     Ok(())
 }
+
+async fn wait_for_lock_state(
+    lock: &mut sqlx::PgConnection,
+    worker_pids: &[i32],
+    expected: bool,
+) -> anyhow::Result<()> {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let all_waiting: bool = sqlx::query_scalar(
+                "SELECT bool_and((pg_backend_pid() = ANY(pg_blocking_pids(pid))) = $2)
+                 FROM unnest($1::integer[]) AS worker(pid)",
+            )
+            .bind(worker_pids)
+            .bind(expected)
+            .fetch_one(&mut *lock)
+            .await?;
+            if all_waiting {
+                return Ok::<_, sqlx::Error>(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .context("PostgreSQL sessions never reached the expected lock state")??;
+    Ok(())
+}
+
+async fn check_requested_effects(
+    pool: &sqlx::PgPool,
+    tenant_id: Uuid,
+    runs: i64,
+) -> Result<(), sqlx::Error> {
+    let counts: (i64, i64, i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT
+            (SELECT COUNT(*) FROM document_processing_jobs WHERE tenant_id = $1),
+            (SELECT COUNT(*) FROM document_processing_steps WHERE tenant_id = $1),
+            (SELECT COALESCE(SUM(last_run_no), 0)::bigint FROM document_processing_contract_sequences WHERE tenant_id = $1),
+            (SELECT COUNT(*) FROM outbox_events WHERE tenant_id = $1::uuid::text AND event_type = 'document.processing.requested.v1'),
+            (SELECT COUNT(*) FROM document_processing_audit_events WHERE tenant_id = $1 AND action = 'requested'),
+            (SELECT COUNT(*) FROM audit_events WHERE tenant_id = $1 AND action = 'document_processing.requested')",
+    )
+    .bind(tenant_id)
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(counts, (runs, 6 * runs, runs, runs, runs, runs));
+    Ok(())
+}
+
+async fn assert_cancelled_before_audit_commit(
+    setup_pool: &sqlx::PgPool,
+    store: &document_processing_postgres::PostgresProcessingStore,
+    job: &ProcessingJob,
+    pid_a: i32,
+) -> anyhow::Result<()> {
+    // Hold only this synthetic tenant's audit lock; cancel our own backend after the
+    // new transaction has inserted its work, but before it can record unified audit.
+    let mut gate = setup_pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(job.tenant_id().to_string())
+        .execute(&mut *gate)
+        .await?;
+    let (aborted, cancelled) = tokio::join!(store.create_job(job), async {
+        let seen_waiting = wait_for_lock_state(&mut gate, &[pid_a], true).await;
+        let cancellation = match seen_waiting {
+            Ok(()) => sqlx::query_scalar::<_, bool>("SELECT pg_cancel_backend($1)")
+                .bind(pid_a)
+                .fetch_one(&mut *gate)
+                .await
+                .context("cancel the isolated request backend"),
+            Err(error) => Err(error),
+        };
+        // Keep the lock until that specific backend leaves the lock wait.
+        let released = if matches!(cancellation, Ok(true)) {
+            wait_for_lock_state(&mut gate, &[pid_a], false).await
+        } else {
+            Ok(())
+        };
+        gate.rollback().await?;
+        released?;
+        cancellation
+    });
+    assert!(cancelled?);
+    assert_eq!(aborted, Err(ProcessingRepositoryError::Failed));
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL database via DATABASE_URL; never use a business database"]
+async fn postgres_contract_request_concurrency_and_rollback_are_durable(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let url = std::env::var("DATABASE_URL")?;
+    let setup_pool = sqlx::PgPool::connect(&url).await?;
+    runtime_migration::MIGRATOR.run(&setup_pool).await?;
+    let source = Source::create(Arc::new(
+        document_postgres::PostgresCreateDocumentUnitOfWork::new(setup_pool.clone()),
+    ))
+    .await?;
+    let make_pool = || {
+        sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&url)
+    };
+    let pool_a = make_pool().await?;
+    let pool_b = make_pool().await?;
+    let pid_a: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&pool_a)
+        .await?;
+    let pid_b: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&pool_b)
+        .await?;
+    assert_ne!(pid_a, pid_b);
+    let a = document_processing_postgres::PostgresProcessingStore::new(pool_a);
+    let b = document_processing_postgres::PostgresProcessingStore::new(pool_b);
+    let media = Some(ContractMediaType::Markdown);
+    let original = source.job("original", media)?;
+    let replay = source.job("original", media)?;
+    assert_ne!(original.id(), replay.id());
+
+    // Observe contention at the adapter's lock rather than just queuing two futures.
+    let mut gate = setup_pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!(
+            "contract-processing:{}:{}:original",
+            source.tenant_id, source.document_id
+        ))
+        .execute(&mut *gate)
+        .await?;
+    let (first, repeated, contention) =
+        tokio::join!(a.create_job(&original), b.create_job(&replay), async {
+            let result = wait_for_lock_state(&mut gate, &[pid_a, pid_b], true).await;
+            gate.rollback().await?;
+            result
+        });
+    contention?;
+    let first = first?;
+    let repeated = repeated?;
+    assert_eq!(first.id(), repeated.id());
+    assert_eq!(first.contract_run_no(), Some(1));
+    assert_eq!(repeated.contract_run_no(), Some(1));
+    let alternate_source = |revision, content_revision| {
+        let mut changed = ProcessingJob::queue_for_revision(
+            source.tenant_id,
+            source.document_id,
+            revision,
+            content_revision,
+            "original".to_owned(),
+            source.operator,
+            3,
+            Utc::now(),
+        )?;
+        changed.bind_contract_profile(ContractMediaType::Markdown)?;
+        Ok::<_, document_processing::ProcessingDomainError>(changed)
+    };
+    let mismatches = [
+        source.job("original", None)?,
+        source.job("original", Some(ContractMediaType::PlainText))?,
+        alternate_source(Uuid::now_v7(), 1)?,
+        alternate_source(source.revision_id, 2)?,
+    ];
+    for mismatch in mismatches {
+        assert_eq!(
+            b.create_job(&mismatch).await,
+            Err(ProcessingRepositoryError::IdempotencyConflict)
+        );
+    }
+    check_requested_effects(&setup_pool, source.tenant_id, 1).await?;
+
+    let rerun = source.job("reprocess", media)?;
+    assert_cancelled_before_audit_commit(&setup_pool, &a, &rerun, pid_a).await?;
+    check_requested_effects(&setup_pool, source.tenant_id, 1).await?;
+    let second = b.create_job(&rerun).await?;
+    assert_ne!(first.id(), second.id());
+    assert_eq!(second.contract_run_no(), Some(2));
+    let latest = b
+        .latest_contract_run(source.tenant_id, source.document_id, source.revision_id)
+        .await?
+        .context("latest run after retry")?;
+    assert_eq!(latest.job.id(), second.id());
+    check_requested_effects(&setup_pool, source.tenant_id, 2).await?;
+    Ok(())
+}

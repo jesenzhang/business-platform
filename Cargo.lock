@@ -1595,6 +1595,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "audit",
+ "audit-postgres",
  "chrono",
  "data-repair",
  "document-processing",
@@ -2809,6 +2810,7 @@ dependencies = [
  "runtime-migration",
  "serde",
  "sqlx",
+ "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",

@@ -48,6 +48,38 @@ pub fn safe_failure_code(code: &str) -> &str {
     }
 }
 
+/// Run the same attribution matrix through both durable adapters.
+pub fn review_cases() -> impl Iterator<Item = (bool, document_processing::ReviewDecision)> {
+    use document_processing::ReviewDecision::{Accepted, Edited, Rejected};
+    [false, true].into_iter().flat_map(|same| {
+        [Accepted, Edited, Rejected]
+            .into_iter()
+            .map(move |decision| (same, decision))
+    })
+}
+
+/// Check both attribution and exactly-once audit effects after replay.
+pub fn assert_review_actors(
+    rows: &[(String, String, String)],
+    creator: Uuid,
+    worker: Uuid,
+    reviewer: Uuid,
+) {
+    let expected = [
+        ("requested", "user", creator),
+        ("candidate_waiting_for_review", "worker", worker),
+        ("review_finalized", "user", reviewer),
+    ]
+    .map(|(name, kind, id)| {
+        (
+            format!("document_processing.{name}"),
+            kind.to_owned(),
+            id.to_string(),
+        )
+    });
+    assert_eq!(rows, expected);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

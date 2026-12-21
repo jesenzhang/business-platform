@@ -25,6 +25,7 @@ policy-sqlite = { workspace = true }
 contract-persistence = { workspace = true }
 
 [dev-dependencies]
+tempfile = "3"
 uuid = { workspace = true }
 
 [lints]

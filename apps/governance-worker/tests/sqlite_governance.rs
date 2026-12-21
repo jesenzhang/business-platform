@@ -6,8 +6,9 @@ use data_integrity::{
     ProcessingIntegrityQuery, PROCESSING_JOB_RESOURCE,
 };
 use data_repair::{
-    CreateRepairExecution, RepairCommand, RepairPersistencePort, RepairRun, RepairRunStatus,
-    RepairStep, RepairStepStatus, RepairTarget,
+    CreateRepairExecution, RepairCommand, RepairError, RepairExecutionContext,
+    RepairHandlerRegistry, RepairPersistencePort, RepairRun, RepairRunStatus, RepairStep,
+    RepairStepStatus, RepairTarget,
 };
 use document_processing_sqlite::{
     run_migrations as run_processing_migrations, SqliteProcessingStore,
@@ -20,8 +21,7 @@ use sqlx::Row;
 use std::sync::Arc;
 use uuid::Uuid;
 
-#[tokio::test]
-async fn sqlite_scan_and_requeue_repair_are_durable() {
+async fn processing_fixture() -> (sqlx::SqlitePool, Uuid, Uuid, Uuid, Uuid) {
     let pool = SqlitePoolOptions::new()
         .max_connections(1)
         .connect("sqlite::memory:")
@@ -72,7 +72,12 @@ async fn sqlite_scan_and_requeue_repair_are_durable() {
         .execute(&pool)
         .await
         .expect("text checkpoint fixture");
+    (pool, tenant_id, job_id, document_id, actor_id)
+}
 
+#[tokio::test]
+async fn sqlite_scan_and_requeue_repair_are_durable() {
+    let (pool, tenant_id, job_id, document_id, actor_id) = processing_fixture().await;
     let governance = Arc::new(SqliteGovernanceStore::new(pool.clone()));
     let scanner = GovernanceWorker::new(Arc::clone(&governance), Arc::clone(&governance))
         .expect("register integrity rules");
@@ -336,4 +341,118 @@ async fn sqlite_scan_and_requeue_repair_are_durable() {
             .expect("read ledger")
             .get("count");
     assert_eq!(ledger_count, 1);
+}
+
+#[tokio::test]
+async fn sqlite_ai_completion_preview_requires_current_local_evidence() -> anyhow::Result<()> {
+    let (pool, tenant_id, job_id, _, actor_id) = processing_fixture().await;
+    let registry =
+        ProcessingRepairRegistry::new(Arc::new(SqliteProcessingStore::new(pool.clone())));
+    let handler = registry
+        .get("reconcile_ai_completion.v1", 1)
+        .await
+        .expect("existing repair");
+    let command = RepairCommand {
+        idempotency_key: "sqlite-local-preview".to_owned(),
+        tenant_id,
+        integrity_finding_id: Uuid::now_v7(),
+        target: RepairTarget {
+            resource_type: PROCESSING_JOB_RESOURCE.to_owned(),
+            resource_id: job_id.to_string(),
+            expected_resource_version: Some(1),
+        },
+        repair_type: "reconcile_ai_completion.v1".to_owned(),
+        repair_version: 1,
+        requested_by: actor_id,
+        reason: "fixture with local completion evidence".to_owned(),
+        batch_limit: 1,
+    };
+    let absent = handler.dry_run(&command).await?;
+    assert!(!absent.executable);
+    assert_eq!(absent.affected_count, 0);
+    assert!(absent.expected_after_hash.is_none() && absent.conflict_reason.is_some());
+
+    let candidate_id = Uuid::now_v7();
+    let now = Utc::now();
+    sqlx::query(
+        "INSERT INTO document_extraction_candidates (id,tenant_id,job_id,schema_version,payload,evidence,provider,model,prompt_version,version,created_at)
+         VALUES (?1,?2,?3,'document-extraction-v1',?4,'[]','fixture','fixture','fixture',1,?5)",
+    )
+    .bind(candidate_id.to_string()).bind(tenant_id.to_string()).bind(job_id.to_string())
+    .bind(serde_json::json!({"content_revision": 1, "fields": []}).to_string())
+    .bind(now.to_rfc3339()).execute(&pool).await?;
+    sqlx::query(
+        "INSERT INTO document_ai_tasks (id,tenant_id,job_id,step_kind,status,output_candidate_id,attempt_count,max_attempts,next_attempt_at,created_at,updated_at)
+         VALUES (?1,?2,?3,'extract_fields','succeeded',?4,0,3,?5,?5,?5)",
+    )
+    .bind(Uuid::now_v7().to_string()).bind(tenant_id.to_string()).bind(job_id.to_string())
+    .bind(candidate_id.to_string()).bind(now.to_rfc3339()).execute(&pool).await?;
+    let ready = handler.dry_run(&command).await?;
+    assert!(ready.executable && ready.expected_after_hash.is_some());
+    assert_eq!(ready.affected_count, 1);
+    assert!(ready.conflict_reason.is_none());
+
+    // A completed task may not borrow a candidate from a different run.
+    let other = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO document_processing_jobs (id,tenant_id,document_id,content_revision,request_key,status,current_step,attempt_count,max_attempts,next_attempt_at,version,created_by,created_at,updated_at)
+         SELECT ?1,tenant_id,document_id,content_revision,'other-run',status,current_step,attempt_count,max_attempts,next_attempt_at,version,created_by,created_at,updated_at
+         FROM document_processing_jobs WHERE id=?2 AND tenant_id=?3",
+    ).bind(other.to_string()).bind(job_id.to_string()).bind(tenant_id.to_string()).execute(&pool).await?;
+    sqlx::query("UPDATE document_extraction_candidates SET job_id=?1 WHERE id=?2")
+        .bind(other.to_string())
+        .bind(candidate_id.to_string())
+        .execute(&pool)
+        .await?;
+    assert!(!handler.dry_run(&command).await?.executable);
+    sqlx::query("UPDATE document_extraction_candidates SET job_id=?1 WHERE id=?2")
+        .bind(job_id.to_string())
+        .bind(candidate_id.to_string())
+        .execute(&pool)
+        .await?;
+    assert!(handler.dry_run(&command).await?.executable);
+
+    // Inject a revision mismatch after the successful preview: execution must re-read.
+    sqlx::query("UPDATE document_extraction_candidates SET payload = ?1 WHERE id = ?2")
+        .bind(serde_json::json!({"content_revision": 2, "fields": []}).to_string())
+        .bind(candidate_id.to_string())
+        .execute(&pool)
+        .await?;
+    let execution = handler
+        .execute(
+            &command,
+            &RepairExecutionContext {
+                run_id: Uuid::now_v7(),
+                step_id: Uuid::now_v7(),
+                worker_id: "sqlite-fixture-repair".to_owned(),
+                fence_version: 1,
+                lease_token: Uuid::now_v7().to_string(),
+                now,
+                lease_expires_at: now + chrono::Duration::minutes(1),
+            },
+        )
+        .await;
+    assert!(matches!(execution, Err(RepairError::Conflict)));
+    let changed = handler.dry_run(&command).await?;
+    assert!(!changed.executable && changed.expected_after_hash.is_none());
+    assert_eq!(changed.affected_count, 0);
+    let state: (String, String, i64) = sqlx::query_as(
+        "SELECT status,current_step,version FROM document_processing_jobs WHERE id=?1",
+    )
+    .bind(job_id.to_string())
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(
+        state,
+        ("waiting_for_ai".to_owned(), "extract_fields".to_owned(), 1)
+    );
+    let effects: (i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT
+            (SELECT COUNT(*) FROM outbox_events),
+            (SELECT COUNT(*) FROM audit_events),
+            (SELECT COUNT(*) FROM document_ai_tasks),
+            (SELECT COUNT(*) FROM document_ai_tasks WHERE status IN ('queued','running','retry_scheduled'))",
+    ).fetch_one(&pool).await?;
+    assert_eq!(effects, (0, 0, 1, 0));
+    Ok(())
 }

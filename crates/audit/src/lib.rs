@@ -34,6 +34,32 @@ pub struct AuditActor {
     pub actor_id: Uuid,
 }
 
+impl AuditActor {
+    /// Automated transitions with no human request or active worker lease.
+    pub const SYSTEM: Self = Self {
+        actor_type: AuditActorType::System,
+        actor_id: Uuid::from_u128(0x875b8ca9_1aea_488f_81fa_af7364f7e86f),
+    };
+
+    #[must_use]
+    pub const fn user(actor_id: Uuid) -> Self {
+        Self {
+            actor_type: AuditActorType::User,
+            actor_id,
+        }
+    }
+
+    /// Derive an opaque tenant-local identity from the verified lease owner.
+    /// Neither the lease token nor the host-specific worker name is persisted.
+    #[must_use]
+    pub fn worker(tenant_id: Uuid, lease_owner: &str) -> Self {
+        Self {
+            actor_type: AuditActorType::Worker,
+            actor_id: Uuid::new_v5(&tenant_id, format!("worker:{lease_owner}").as_bytes()),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuditAction(String);
 

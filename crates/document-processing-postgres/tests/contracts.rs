@@ -1,8 +1,10 @@
+use audit::{AuditChainScope, AuditQuery};
+use audit_postgres::PostgresAuditStore;
 use chrono::{Duration, Utc};
 use document_processing::ports::{
-    CompleteAiTaskCommand, ExecutionFence, FinalizeReviewCommand, ProcessingExecutionUnitOfWork,
-    ProcessingJobClaimPort, ProcessingJobCommandPort, ProcessingJobQuery,
-    ProcessingRepositoryError, TextArtifactReference,
+    ClassifiedProcessingFailure, CompleteAiTaskCommand, ExecutionFence, FinalizeReviewCommand,
+    ProcessingExecutionUnitOfWork, ProcessingFailureDisposition, ProcessingJobClaimPort,
+    ProcessingJobCommandPort, ProcessingJobQuery, ProcessingRepositoryError, TextArtifactReference,
 };
 use document_processing::{
     CandidateReview, DeterministicLocalExtractor, DocumentFieldExtractor, ExtractionRequest,
@@ -273,6 +275,25 @@ async fn postgres_processing_contract_reclaims_expired_ai_task() {
     .await
     .unwrap_or_else(|_| unreachable!());
 
+    // A concurrent cancellation holds the job row before touching the AI task.
+    // A reaper must skip it, leaving both rows intact until the next pass.
+    let mut pending = pool.begin().await.unwrap_or_else(|_| unreachable!());
+    sqlx::query(
+        "SELECT id FROM document_processing_jobs WHERE tenant_id = $1 AND id = $2 FOR UPDATE",
+    )
+    .bind(tenant)
+    .bind(job.id())
+    .fetch_one(&mut *pending)
+    .await
+    .unwrap_or_else(|_| unreachable!());
+    let skipped = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        store.reclaim_expired_ai_tasks(now),
+    )
+    .await;
+    assert!(matches!(skipped, Ok(Ok(0))));
+    pending.rollback().await.unwrap_or_else(|_| unreachable!());
+
     assert_eq!(
         ProcessingExecutionUnitOfWork::reclaim_expired_ai_tasks(&store, now)
             .await
@@ -318,8 +339,14 @@ async fn postgres_processing_contract_reclaims_expired_ai_task() {
 
 #[tokio::test]
 #[ignore = "requires PostgreSQL and migrations"]
-#[allow(clippy::too_many_lines)]
 async fn postgres_processing_revision_one_uow_is_atomic_and_replayable() {
+    for (same, decision) in document_processing_contracts::review_cases() {
+        check_review(same, decision).await;
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+async fn check_review(same: bool, decision: ReviewDecision) {
     let url = std::env::var("DATABASE_URL").unwrap_or_else(|_| {
         "postgres://postgres:postgres@localhost:5432/business_platform".to_string()
     });
@@ -340,6 +367,9 @@ async fn postgres_processing_revision_one_uow_is_atomic_and_replayable() {
     )
     .unwrap_or_else(|_| unreachable!());
     store.create(&job).await.unwrap_or_else(|_| unreachable!());
+    // Replaying the original request must not duplicate its audit fact.
+    let replay = store.create(&job).await.unwrap_or_else(|_| unreachable!());
+    assert_eq!(replay.id(), job.id());
     let claimed = store
         .claim_next("uow-business", Utc::now(), 30)
         .await
@@ -500,9 +530,10 @@ async fn postgres_processing_revision_one_uow_is_atomic_and_replayable() {
         id: Uuid::now_v7(),
         tenant_id: tenant,
         candidate_id: candidate.id(),
-        reviewer_id: user,
-        decision: ReviewDecision::Accepted,
-        patch: None,
+        reviewer_id: if same { user } else { Uuid::now_v7() },
+        decision,
+        patch: (decision == ReviewDecision::Edited)
+            .then(|| serde_json::json!({"title": "Edited title"})),
         comment: None,
         candidate_version: candidate.version(),
         created_at: Utc::now(),
@@ -577,7 +608,14 @@ async fn postgres_processing_revision_one_uow_is_atomic_and_replayable() {
         .await
         .unwrap_or_else(|_| unreachable!());
     assert!(!finalized.replayed);
-    assert_eq!(finalized.job.status(), ProcessingJobStatus::Succeeded);
+    assert_eq!(
+        finalized.job.status(),
+        if decision == ReviewDecision::Rejected {
+            ProcessingJobStatus::Rejected
+        } else {
+            ProcessingJobStatus::Succeeded
+        }
+    );
     let replayed = store
         .finalize_review(
             FinalizeReviewCommand {
@@ -592,6 +630,26 @@ async fn postgres_processing_revision_one_uow_is_atomic_and_replayable() {
         .await
         .unwrap_or_else(|_| unreachable!());
     assert!(replayed.replayed);
+    let actors: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT action, actor_type, actor_id::text FROM audit_events
+         WHERE tenant_id = $1 AND resource_type = 'processing_job' AND resource_id = $2
+           AND action IN ('document_processing.requested', 'document_processing.candidate_waiting_for_review', 'document_processing.review_finalized')
+         ORDER BY stream_sequence",
+    )
+    .bind(tenant)
+    .bind(job.id().to_string())
+    .fetch_all(&pool)
+    .await
+    .unwrap_or_else(|_| unreachable!());
+    document_processing_contracts::assert_review_actors(
+        &actors,
+        user,
+        audit::AuditActor::worker(tenant, &candidate_fence.worker_id).actor_id,
+        review.reviewer_id,
+    );
+    verify_processing_chain(&pool, tenant)
+        .await
+        .unwrap_or_else(|_| unreachable!());
     let conflict = store
         .finalize_review(
             FinalizeReviewCommand {
@@ -685,4 +743,578 @@ async fn postgres_processing_revision_one_uow_is_atomic_and_replayable() {
         .execute(&pool)
         .await
         .unwrap_or_else(|_| unreachable!());
+}
+
+#[derive(Clone, Copy)]
+enum CancelBoundary {
+    CompleteStep,
+    RetryStep,
+    CancelledDisposition,
+    Release,
+    LegacyRelease,
+    Reclaim,
+    LegacyReclaim,
+}
+
+async fn finish_cancellation(
+    store: &PostgresProcessingStore,
+    job: &ProcessingJob,
+    fence: &ExecutionFence,
+    boundary: CancelBoundary,
+) -> Result<(), ProcessingRepositoryError> {
+    let tenant = job.tenant_id();
+    let job_id = job.id();
+    let now = Utc::now();
+    match boundary {
+        CancelBoundary::CompleteStep => {
+            store
+                .complete_step(
+                    tenant,
+                    job_id,
+                    ProcessingStepKind::ValidateSource,
+                    None,
+                    fence,
+                    now,
+                )
+                .await?;
+        }
+        CancelBoundary::RetryStep | CancelBoundary::CancelledDisposition => {
+            let disposition = match boundary {
+                CancelBoundary::RetryStep => ProcessingFailureDisposition::Retry {
+                    backoff: Duration::seconds(1),
+                },
+                _ => ProcessingFailureDisposition::Cancelled,
+            };
+            store
+                .retry_or_fail_step(
+                    tenant,
+                    job_id,
+                    ProcessingStepKind::ValidateSource,
+                    ClassifiedProcessingFailure {
+                        disposition,
+                        code: "test_cancel".to_owned(),
+                        message: None,
+                    },
+                    fence,
+                    now,
+                )
+                .await?;
+        }
+        CancelBoundary::Release => store.release_job(tenant, job_id, fence, now).await?,
+        CancelBoundary::LegacyRelease => {
+            ProcessingJobClaimPort::release(
+                store,
+                job_id,
+                &fence.worker_id,
+                &fence.lease_token,
+                fence.fence_version,
+                now,
+            )
+            .await?;
+        }
+        CancelBoundary::LegacyReclaim => {
+            ProcessingJobClaimPort::reclaim_expired(store, now + Duration::seconds(120)).await?;
+        }
+        CancelBoundary::Reclaim => {
+            store
+                .reclaim_expired_jobs(now + Duration::seconds(120))
+                .await?;
+        }
+    }
+    Ok(())
+}
+
+async fn cancellation_evidence(
+    pool: &PgPool,
+    job: &ProcessingJob,
+) -> Result<(i64, i64, i64, i64), sqlx::Error> {
+    let (requested, recorded): (i64, i64) = sqlx::query_as(
+        "SELECT COUNT(*) FILTER (WHERE action = 'processing_cancel_requested'),
+                COUNT(*) FILTER (WHERE action = 'processing_cancelled')
+         FROM document_processing_audit_events WHERE tenant_id = $1 AND job_id = $2",
+    )
+    .bind(job.tenant_id())
+    .bind(job.id())
+    .fetch_one(pool)
+    .await?;
+    let (cancelled, retried): (i64, i64) = sqlx::query_as(
+        "SELECT COUNT(*) FILTER (WHERE event_type = 'document.processing.cancelled.v1'),
+                COUNT(*) FILTER (WHERE event_type = 'document.processing.retry-scheduled.v1')
+         FROM outbox_events WHERE tenant_id = $1 AND aggregate_id = $2",
+    )
+    .bind(job.tenant_id().to_string())
+    .bind(job.id().to_string())
+    .fetch_one(pool)
+    .await?;
+    Ok((requested, recorded, cancelled, retried))
+}
+
+#[derive(Debug, PartialEq, Eq, sqlx::FromRow)]
+struct CancellationAudit {
+    action: String,
+    result: String,
+    actor_type: String,
+    actor_id: String,
+}
+
+impl CancellationAudit {
+    fn requested_by(requester: Uuid) -> Self {
+        Self {
+            action: "document_processing.processing_cancel_requested".to_owned(),
+            result: "succeeded".to_owned(),
+            actor_type: "user".to_owned(),
+            actor_id: requester.to_string(),
+        }
+    }
+
+    fn cancelled_by_user(requester: Uuid) -> Self {
+        Self {
+            action: "document_processing.processing_cancelled".to_owned(),
+            result: "cancelled".to_owned(),
+            actor_type: "user".to_owned(),
+            actor_id: requester.to_string(),
+        }
+    }
+
+    fn cancelled_by_system() -> Self {
+        Self {
+            action: "document_processing.processing_cancelled".to_owned(),
+            result: "cancelled".to_owned(),
+            actor_type: "system".to_owned(),
+            actor_id: "875b8ca9-1aea-488f-81fa-af7364f7e86f".to_owned(),
+        }
+    }
+}
+
+async fn audit_cancellation_result(
+    pool: &PgPool,
+    job: &ProcessingJob,
+) -> Result<Vec<CancellationAudit>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT action, result, actor_type, actor_id::text AS actor_id FROM audit_events
+         WHERE tenant_id = $1 AND resource_type = 'processing_job' AND resource_id = $2
+           AND action IN ('document_processing.processing_cancel_requested',
+                          'document_processing.processing_cancelled')
+         ORDER BY stream_sequence",
+    )
+    .bind(job.tenant_id())
+    .bind(job.id().to_string())
+    .fetch_all(pool)
+    .await
+}
+
+async fn start_cancellable_job(
+    store: &PostgresProcessingStore,
+    tenant: Uuid,
+    document: Uuid,
+    user: Uuid,
+) -> Result<(ProcessingJob, ExecutionFence), Box<dyn std::error::Error>> {
+    let now = Utc::now();
+    let job = ProcessingJob::queue(
+        tenant,
+        document,
+        1,
+        format!("cancel-fact-{}", Uuid::now_v7()),
+        user,
+        3,
+        now - Duration::days(1),
+    )?;
+    store.create(&job).await?;
+    let claimed = store
+        .claim_next("cancel-fact-worker", now, 60)
+        .await?
+        .ok_or_else(|| std::io::Error::other("fixture must be claimable"))?;
+    assert_eq!(claimed.job.id(), job.id());
+    let fence = ExecutionFence::new(
+        "cancel-fact-worker",
+        claimed.lease_token,
+        claimed.fence_version,
+    );
+    store
+        .start_step(
+            tenant,
+            job.id(),
+            ProcessingStepKind::ValidateSource,
+            &fence,
+            now,
+        )
+        .await?;
+    Ok((job, fence))
+}
+
+async fn request_cancellation(
+    pool: &PgPool,
+    store: &PostgresProcessingStore,
+    job: &ProcessingJob,
+    fence: &ExecutionFence,
+    user: Uuid,
+) -> Result<(), Box<dyn std::error::Error>> {
+    for _ in 0..2 {
+        let pending = store
+            .cancel_processing(job.tenant_id(), job.id(), user, Utc::now())
+            .await?;
+        assert_eq!(pending.status(), ProcessingJobStatus::Running);
+        assert!(pending.cancel_requested_at().is_some());
+    }
+    assert_eq!(cancellation_evidence(pool, job).await?, (1, 0, 0, 0));
+    assert_eq!(
+        audit_cancellation_result(pool, job).await?,
+        [CancellationAudit::requested_by(user)],
+    );
+    let stale = ExecutionFence::new(&fence.worker_id, "stale-token", fence.fence_version);
+    assert!(matches!(
+        finish_cancellation(store, job, &stale, CancelBoundary::CompleteStep).await,
+        Err(ProcessingRepositoryError::LeaseLost)
+    ));
+    assert_eq!(cancellation_evidence(pool, job).await?, (1, 0, 0, 0));
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated PostgreSQL integration database"]
+async fn cancellation_records_one_fact_at_each_running_boundary(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let pool = PgPool::connect(&std::env::var("DATABASE_URL")?).await?;
+    let (tenant, document, user) = setup(&pool).await;
+    let store = PostgresProcessingStore::new(pool.clone());
+    let requester = Uuid::now_v7();
+    for boundary in [
+        CancelBoundary::CompleteStep,
+        CancelBoundary::RetryStep,
+        CancelBoundary::CancelledDisposition,
+        CancelBoundary::Release,
+        CancelBoundary::LegacyRelease,
+        CancelBoundary::Reclaim,
+        CancelBoundary::LegacyReclaim,
+    ] {
+        let (job, fence) = start_cancellable_job(&store, tenant, document, user).await?;
+        request_cancellation(&pool, &store, &job, &fence, requester).await?;
+        finish_cancellation(&store, &job, &fence, boundary).await?;
+        let terminal = store
+            .cancel_processing(tenant, job.id(), user, Utc::now())
+            .await?;
+        assert_eq!(terminal.status(), ProcessingJobStatus::Cancelled);
+        assert!(matches!(
+            finish_cancellation(&store, &job, &fence, CancelBoundary::CompleteStep).await,
+            Err(ProcessingRepositoryError::LeaseLost)
+        ));
+        assert_eq!(cancellation_evidence(&pool, &job).await?, (1, 1, 1, 0));
+        assert_eq!(
+            audit_cancellation_result(&pool, &job).await?,
+            [
+                CancellationAudit::requested_by(requester),
+                CancellationAudit::cancelled_by_system(),
+            ],
+        );
+    }
+    verify_processing_chain(&pool, tenant).await?;
+    clean_cancellation_fixture(&pool, tenant, document).await?;
+    Ok(())
+}
+
+async fn verify_processing_chain(pool: &PgPool, tenant_id: Uuid) -> Result<(), audit::AuditError> {
+    let chain = PostgresAuditStore::new(pool.clone())
+        .verify_chain(AuditChainScope {
+            tenant_id,
+            from: None,
+            to: None,
+        })
+        .await?;
+    assert!(
+        chain.valid,
+        "processing audit hash chain failed verification"
+    );
+    assert_eq!(chain.legacy_count, 0);
+    assert!(chain.verified_count > 0);
+    assert_eq!(chain.checked, chain.verified_count);
+    Ok(())
+}
+
+async fn clean_cancellation_fixture(
+    pool: &PgPool,
+    tenant: Uuid,
+    document: Uuid,
+) -> Result<(), sqlx::Error> {
+    // Clean only this fixture tenant's job, document and outbox rows.
+    sqlx::query("DELETE FROM document_processing_jobs WHERE tenant_id = $1")
+        .bind(tenant)
+        .execute(pool)
+        .await?;
+    sqlx::query("DELETE FROM documents WHERE tenant_id = $1 AND id = $2")
+        .bind(tenant)
+        .bind(document)
+        .execute(pool)
+        .await?;
+    sqlx::query("DELETE FROM outbox_events WHERE tenant_id = $1")
+        .bind(tenant.to_string())
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+async fn start_cancellable_ai_task(
+    store: &PostgresProcessingStore,
+    tenant: Uuid,
+    document: Uuid,
+    user: Uuid,
+) -> Result<(ProcessingJob, Uuid, ExecutionFence), Box<dyn std::error::Error>> {
+    let (job, business_fence) = start_cancellable_job(store, tenant, document, user).await?;
+    store
+        .complete_step(
+            tenant,
+            job.id(),
+            ProcessingStepKind::ValidateSource,
+            None,
+            &business_fence,
+            Utc::now(),
+        )
+        .await?;
+    store
+        .start_step(
+            tenant,
+            job.id(),
+            ProcessingStepKind::DetectType,
+            &business_fence,
+            Utc::now(),
+        )
+        .await?;
+    store
+        .complete_step(
+            tenant,
+            job.id(),
+            ProcessingStepKind::DetectType,
+            None,
+            &business_fence,
+            Utc::now(),
+        )
+        .await?;
+    store
+        .start_step(
+            tenant,
+            job.id(),
+            ProcessingStepKind::ExtractText,
+            &business_fence,
+            Utc::now(),
+        )
+        .await?;
+    let task = store
+        .enqueue_ai_and_wait(
+            tenant,
+            job.id(),
+            TextArtifactReference {
+                key: format!(
+                    "tenants/{tenant}/processing-jobs/{}/artifacts/text/hash.txt",
+                    job.id()
+                ),
+                content_hash: "hash".to_owned(),
+                content_revision: 1,
+                byte_count: 10,
+                line_count: 1,
+                character_count: 10,
+            },
+            &business_fence,
+            Utc::now(),
+        )
+        .await?;
+    let claimed = store
+        .claim_next_ai_task("cancel-fact-ai-worker", Utc::now(), 60)
+        .await?
+        .ok_or_else(|| std::io::Error::other("AI task fixture must be claimable"))?;
+    assert_eq!(claimed.id, task.id);
+    let fence = ExecutionFence::new(
+        "cancel-fact-ai-worker",
+        claimed
+            .lease_token
+            .ok_or_else(|| std::io::Error::other("AI lease must have a token"))?,
+        claimed.fence_version,
+    );
+    Ok((job, task.id, fence))
+}
+
+#[tokio::test]
+#[ignore = "requires a dedicated migrated PostgreSQL database for transactional fault injection"]
+async fn cancellation_rolls_back_audit_task_and_outbox_together(
+) -> Result<(), Box<dyn std::error::Error>> {
+    // This case installs a fault trigger. Never use the application database.
+    let options: sqlx::postgres::PgConnectOptions =
+        std::env::var("BP_PROCESSING_TEST_DATABASE_URL")?.parse()?;
+    if options.get_host() != "127.0.0.1" || options.get_database() != Some("bp_fault_disposable") {
+        return Err("expected a disposable loopback fault-injection database".into());
+    }
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .connect_with(options)
+        .await?;
+    let (database, empty): (String, bool) = sqlx::query_as(
+        "SELECT current_database()::text, NOT EXISTS (SELECT 1 FROM document_processing_jobs)",
+    )
+    .fetch_one(&pool)
+    .await?;
+    if database != "bp_fault_disposable" || !empty {
+        return Err("fault-injection database must be empty and isolated".into());
+    }
+    let (tenant, document, user) = setup(&pool).await;
+    let store = PostgresProcessingStore::new(pool.clone());
+    let (job, task_id, fence) = start_cancellable_ai_task(&store, tenant, document, user).await?;
+    // Reject only the synthetic requester. This trigger fires at the final audit append.
+    let requester = Uuid::from_u128(0xa8b69e3f_ae1f_434b_84a8_4ef8162ae2da);
+    sqlx::query(
+        "CREATE FUNCTION test_cancel_audit_failure() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN RAISE EXCEPTION 'injected cancellation audit failure'; END; $$",
+    )
+    .execute(&pool)
+    .await?;
+    sqlx::query("CREATE TRIGGER test_cancel_audit_failure_trigger BEFORE INSERT ON audit_events
+        FOR EACH ROW WHEN (NEW.action = 'document_processing.processing_cancelled' AND NEW.actor_id = 'a8b69e3f-ae1f-434b-84a8-4ef8162ae2da')
+        EXECUTE FUNCTION test_cancel_audit_failure()").execute(&pool).await?;
+    let result = store
+        .cancel_processing(tenant, job.id(), requester, Utc::now())
+        .await;
+    sqlx::query("DROP TRIGGER test_cancel_audit_failure_trigger ON audit_events")
+        .execute(&pool)
+        .await?;
+    sqlx::query("DROP FUNCTION test_cancel_audit_failure()")
+        .execute(&pool)
+        .await?;
+    assert!(result.is_err());
+    assert_eq!(cancellation_evidence(&pool, &job).await?, (0, 0, 0, 0));
+    assert!(audit_cancellation_result(&pool, &job).await?.is_empty());
+    // The original lease is still usable, including the parent job check.
+    store
+        .heartbeat_ai_task(tenant, task_id, &fence, Utc::now(), 60)
+        .await?;
+    let cancelled = store
+        .cancel_processing(tenant, job.id(), requester, Utc::now())
+        .await?;
+    assert_eq!(cancelled.status(), ProcessingJobStatus::Cancelled);
+    assert_eq!(cancellation_evidence(&pool, &job).await?, (1, 1, 1, 0));
+    verify_processing_chain(&pool, tenant).await?;
+    clean_cancellation_fixture(&pool, tenant, document).await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires a dedicated migrated PostgreSQL database and independent worker connections"]
+async fn concurrent_cancellation_and_ai_settlement_are_serializable(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let url = std::env::var("DATABASE_URL")?;
+    let pool = PgPool::connect(&url).await?;
+    let (tenant, document, user) = setup(&pool).await;
+    let api = PostgresProcessingStore::new(pool.clone());
+    let worker = PostgresProcessingStore::new(PgPool::connect(&url).await?);
+    for _ in 0..4 {
+        let (job, task_id, fence) = start_cancellable_ai_task(&api, tenant, document, user).await?;
+        let candidate = DeterministicLocalExtractor
+            .extract(ExtractionRequest {
+                tenant_id: tenant,
+                job_id: job.id(),
+                profile: document_processing::FieldExtractionProfile::DocumentGenericV1,
+                content_revision: 1,
+                content_type: "text/plain".to_string(),
+                text: "UoW title\nbody".to_string(),
+                line_count: 2,
+                character_count: 14,
+            })
+            .await
+            .map_err(|_| std::io::Error::other("candidate fixture"))?;
+        let command = CompleteAiTaskCommand {
+            tenant_id: tenant,
+            job_id: job.id(),
+            task_id,
+            fence,
+            candidate,
+        };
+        let (cancel, complete) = tokio::join!(
+            api.cancel_processing(tenant, job.id(), user, Utc::now()),
+            worker.complete_ai_and_resume(command, Utc::now()),
+        );
+        assert_eq!(cancel?.status(), ProcessingJobStatus::Cancelled);
+        let candidates: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM document_extraction_candidates WHERE tenant_id = $1 AND job_id = $2")
+            .bind(tenant).bind(job.id()).fetch_one(&pool).await?;
+        match complete {
+            Ok(resumed) => {
+                assert_eq!(
+                    resumed.current_step(),
+                    ProcessingStepKind::ValidateCandidate
+                );
+                assert_eq!(candidates, 1);
+            }
+            Err(ProcessingRepositoryError::LeaseLost) => assert_eq!(candidates, 0),
+            Err(error) => return Err(error.into()),
+        }
+        assert_eq!(cancellation_evidence(&pool, &job).await?, (1, 1, 1, 0));
+    }
+    verify_processing_chain(&pool, tenant).await?;
+    clean_cancellation_fixture(&pool, tenant, document).await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated PostgreSQL integration database"]
+async fn cancellation_records_one_fact_at_each_ai_boundary(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let pool = PgPool::connect(&std::env::var("DATABASE_URL")?).await?;
+    let (tenant, document, user) = setup(&pool).await;
+    let store = PostgresProcessingStore::new(pool.clone());
+    let requester = Uuid::now_v7();
+    for requested in [true, false] {
+        let (job, task_id, fence) =
+            start_cancellable_ai_task(&store, tenant, document, user).await?;
+        let failure = ClassifiedProcessingFailure {
+            disposition: ProcessingFailureDisposition::Cancelled,
+            code: "test_cancel".to_owned(),
+            message: None,
+        };
+        if requested {
+            let cancelled = store
+                .cancel_processing(tenant, job.id(), requester, Utc::now())
+                .await?;
+            assert_eq!(cancelled.status(), ProcessingJobStatus::Cancelled);
+        } else {
+            let task = store
+                .fail_ai_task(
+                    tenant,
+                    job.id(),
+                    task_id,
+                    failure.clone(),
+                    &fence,
+                    Utc::now(),
+                )
+                .await?;
+            assert_eq!(task.status, "cancelled");
+            assert!(
+                task.lease_owner.is_none()
+                    && task.lease_token.is_none()
+                    && task.lease_expires_at.is_none()
+            );
+        }
+        assert!(matches!(
+            store
+                .fail_ai_task(tenant, job.id(), task_id, failure, &fence, Utc::now())
+                .await,
+            Err(ProcessingRepositoryError::LeaseLost)
+        ));
+        let replay = store
+            .cancel_processing(tenant, job.id(), user, Utc::now())
+            .await?;
+        assert_eq!(replay.status(), ProcessingJobStatus::Cancelled);
+        assert_eq!(
+            cancellation_evidence(&pool, &job).await?,
+            (i64::from(requested), 1, 1, 0)
+        );
+        let audit = audit_cancellation_result(&pool, &job).await?;
+        if requested {
+            assert_eq!(
+                audit,
+                [
+                    CancellationAudit::requested_by(requester),
+                    CancellationAudit::cancelled_by_user(requester),
+                ],
+            );
+        } else {
+            assert_eq!(audit, [CancellationAudit::cancelled_by_system()]);
+        }
+    }
+    verify_processing_chain(&pool, tenant).await?;
+    clean_cancellation_fixture(&pool, tenant, document).await?;
+    Ok(())
 }

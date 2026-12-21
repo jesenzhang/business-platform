@@ -39,6 +39,9 @@ use sqlx_core::transaction::TransactionManager;
 use std::ops::{Deref, DerefMut};
 use uuid::Uuid;
 
+#[cfg(test)]
+mod legacy_upgrade;
+
 #[allow(dead_code, clippy::too_many_arguments)]
 mod legacy {
     use async_trait::async_trait;
@@ -499,6 +502,67 @@ impl SqliteProcessingStore {
         &self.pool
     }
 
+    async fn cancel_in_transaction(
+        &self,
+        tenant_id: Uuid,
+        job_id: Uuid,
+        requested_by: Option<Uuid>,
+        now: DateTime<Utc>,
+    ) -> Result<ProcessingJob, ProcessingRepositoryError> {
+        let mut connection = begin_immediate(&self.pool).await?;
+        let Some(mut job) = load_job_for_update(&mut connection, tenant_id, job_id).await? else {
+            return Err(ProcessingRepositoryError::NotFound);
+        };
+        if job.status().is_terminal() {
+            commit_immediate(&mut connection).await?;
+            return Ok(job);
+        }
+        if job.cancel_requested_at().is_some() {
+            commit_immediate(&mut connection).await?;
+            return Ok(job);
+        }
+        let expected = job.aggregate_version().value();
+        job.request_cancel(now)
+            .map_err(|_| ProcessingRepositoryError::Failed)?;
+        if job.status() == ProcessingJobStatus::WaitingForAi {
+            job.cancel(None, now)
+                .map_err(|_| ProcessingRepositoryError::Failed)?;
+            sqlx::query("UPDATE document_ai_tasks SET status = 'cancelled', cancel_requested_at = COALESCE(cancel_requested_at, ?1), lease_owner = NULL, lease_token = NULL, lease_expires_at = NULL, updated_at = ?1 WHERE tenant_id = ?2 AND job_id = ?3 AND status IN ('queued', 'running')")
+                .bind(now.to_rfc3339())
+                .bind(tenant_id.to_string())
+                .bind(job_id.to_string())
+                .execute(&mut *connection)
+                .await
+                .map_err(map_sql_error)?;
+        }
+        save_job_without_fence(&mut connection, &job, expected).await?;
+        insert_processing_audit(
+            &mut connection,
+            &job,
+            "processing_cancel_requested",
+            requested_by.map_or(AuditActor::SYSTEM, AuditActor::user),
+            serde_json::json!({}),
+            now,
+        )
+        .await?;
+        // A running job acknowledges the request at its next fenced boundary.
+        if job.status() == ProcessingJobStatus::Cancelled {
+            record_processing_cancelled(
+                &mut connection,
+                &job,
+                requested_by,
+                requested_by.map_or_else(
+                    || serde_json::json!({}),
+                    |id| serde_json::json!({"requested_by": id}),
+                ),
+                now,
+            )
+            .await?;
+        }
+        commit_immediate(&mut connection).await?;
+        Ok(job)
+    }
+
     async fn preview_processing_repair<F>(
         &self,
         command: &RepairCommand,
@@ -506,7 +570,20 @@ impl SqliteProcessingStore {
         predicate: F,
     ) -> Result<RepairPreview, RepairError>
     where
-        F: FnOnce(&ProcessingJob) -> bool,
+        F: FnOnce(&ProcessingJob) -> bool + Send,
+    {
+        self.preview_processing_repair_with(command, summary, async |_, job| Ok(predicate(job)))
+            .await
+    }
+
+    async fn preview_processing_repair_with<F>(
+        &self,
+        command: &RepairCommand,
+        summary: &str,
+        predicate: F,
+    ) -> Result<RepairPreview, RepairError>
+    where
+        F: AsyncFnOnce(&mut SqliteConnection, &ProcessingJob) -> Result<bool, RepairError>,
     {
         command.validate()?;
         let resource_id = command.target.uuid()?;
@@ -526,7 +603,7 @@ impl SqliteProcessingStore {
             .target
             .expected_resource_version
             .is_none_or(|expected| expected == version);
-        let executable = version_ok && predicate(&job);
+        let executable = version_ok && predicate(&mut connection, &job).await?;
         let conflict_reason = if !version_ok {
             Some("resource version does not match the dry-run precondition".to_string())
         } else if !executable {
@@ -962,16 +1039,14 @@ impl ProcessingJobCommandPort for SqliteProcessingStore {
         .execute(&mut *connection)
         .await
         .map_err(map_sql_error)?;
-        if media_type.is_some() {
-            insert_processing_audit(
-                &mut connection,
-                &stored,
-                "requested",
-                Some(job.created_by()),
-                serde_json::json!({"revision_id": job.document_revision_id(), "content_revision": job.document_content_revision(), "run_no": stored.contract_run_no()}),
-                job.created_at(),
-            ).await?;
-        }
+        insert_processing_audit(
+            &mut connection,
+            &stored,
+            "requested",
+            AuditActor::user(job.created_by()),
+            serde_json::json!({"revision_id": job.document_revision_id(), "content_revision": job.document_content_revision(), "run_no": stored.contract_run_no()}),
+            job.created_at(),
+        ).await?;
         connection.commit().await.map_err(map_sql_error)?;
         Ok(stored)
     }
@@ -1016,26 +1091,9 @@ impl ProcessingJobCommandPort for SqliteProcessingStore {
         tenant_id: Uuid,
         job_id: Uuid,
     ) -> Result<ProcessingJob, ProcessingRepositoryError> {
-        let mut connection = self.pool.acquire().await.map_err(map_sql_error)?;
-        sqlx::query("BEGIN IMMEDIATE")
-            .execute(&mut *connection)
+        // This internal compatibility port has no user identity.
+        self.cancel_in_transaction(tenant_id, job_id, None, Utc::now())
             .await
-            .map_err(map_sql_error)?;
-        let Some(mut job) = load_job(&mut connection, tenant_id, job_id).await? else {
-            rollback(&mut connection).await?;
-            return Err(ProcessingRepositoryError::NotFound);
-        };
-        let expected = job.aggregate_version().value();
-        if job.request_cancel(Utc::now()).is_err() {
-            rollback(&mut connection).await?;
-            return Err(ProcessingRepositoryError::Failed);
-        }
-        save_job(&mut connection, &job, expected).await?;
-        sqlx::query("COMMIT")
-            .execute(&mut *connection)
-            .await
-            .map_err(map_sql_error)?;
-        Ok(job)
     }
 }
 
@@ -1118,38 +1176,21 @@ impl ProcessingJobClaimPort for SqliteProcessingStore {
         fence_version: i64,
         now: DateTime<Utc>,
     ) -> Result<(), ProcessingRepositoryError> {
-        let mut connection = self.pool.acquire().await.map_err(map_sql_error)?;
-        let Some(mut job) = load_job_by_id(&mut connection, job_id).await? else {
-            return Err(ProcessingRepositoryError::NotFound);
+        // End the lookup before opening the fenced transaction, including
+        // when the local SQLite pool has a single connection.
+        let tenant_id = {
+            let mut connection = self.pool.acquire().await.map_err(map_sql_error)?;
+            load_job_by_id(&mut connection, job_id)
+                .await?
+                .ok_or(ProcessingRepositoryError::NotFound)?
+                .tenant_id()
         };
-        let expected = job.aggregate_version().value();
-        job.release(worker_id, lease_token, fence_version, now)
-            .map_err(|_| ProcessingRepositoryError::LeaseLost)?;
-        save_job(&mut connection, &job, expected).await
+        let fence = ExecutionFence::new(worker_id, lease_token, fence_version);
+        self.release_job(tenant_id, job_id, &fence, now).await
     }
 
     async fn reclaim_expired(&self, now: DateTime<Utc>) -> Result<u64, ProcessingRepositoryError> {
-        let mut connection = self.pool.acquire().await.map_err(map_sql_error)?;
-        let rows = sqlx::query_as::<_, JobRow>(
-            "SELECT id, tenant_id, document_id, document_revision_id, content_revision, request_key, status, current_step, attempt_count, max_attempts, next_attempt_at, cancel_requested_at, failure_code, failure_message, lease_owner, lease_token, lease_expires_at, fence_version, version, created_by, created_at, updated_at, correlation_id, contract_profile, contract_media_type, contract_run_no FROM document_processing_jobs WHERE lease_expires_at IS NOT NULL AND lease_expires_at <= ?1",
-        )
-        .bind(now.to_rfc3339())
-        .fetch_all(&mut *connection)
-        .await
-        .map_err(map_sql_error)?;
-        let mut reclaimed = 0_u64;
-        for row in rows {
-            let mut job = to_job(row)?;
-            let expected = job.aggregate_version().value();
-            if job
-                .reclaim_expired(now)
-                .map_err(|_| ProcessingRepositoryError::Failed)?
-            {
-                save_job(&mut connection, &job, expected).await?;
-                reclaimed = reclaimed.saturating_add(1);
-            }
-        }
-        Ok(reclaimed)
+        self.reclaim_expired_jobs(now).await
     }
 }
 
@@ -1912,10 +1953,12 @@ async fn insert_processing_audit(
     connection: &mut SqliteConnection,
     job: &ProcessingJob,
     action: &str,
-    actor_id: Option<Uuid>,
+    actor: AuditActor,
     details: serde_json::Value,
     occurred_at: DateTime<Utc>,
 ) -> Result<(), ProcessingRepositoryError> {
+    // Only human requests carry an actor ID in the legacy processing journal.
+    let actor_id = (actor.actor_type == AuditActorType::User).then_some(actor.actor_id);
     sqlx::query("INSERT INTO document_processing_audit_events (id, tenant_id, job_id, action, actor_id, details, occurred_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)")
         .bind(Uuid::now_v7().to_string())
         .bind(job.tenant_id().to_string())
@@ -1927,22 +1970,47 @@ async fn insert_processing_audit(
         .execute(&mut *connection)
         .await
         .map_err(map_sql_error)?;
-    insert_unified_audit(connection, job, action, actor_id, details, occurred_at).await?;
+    insert_unified_audit(connection, job, action, actor, details, occurred_at).await?;
     Ok(())
+}
+
+async fn record_processing_cancelled(
+    connection: &mut SqliteConnection,
+    job: &ProcessingJob,
+    actor_id: Option<Uuid>,
+    details: serde_json::Value,
+    now: DateTime<Utc>,
+) -> Result<(), ProcessingRepositoryError> {
+    insert_processing_outbox(
+        connection,
+        job,
+        "document.processing.cancelled.v1",
+        details.clone(),
+        now,
+    )
+    .await?;
+    insert_processing_audit(
+        connection,
+        job,
+        "processing_cancelled",
+        actor_id.map_or(AuditActor::SYSTEM, AuditActor::user),
+        details,
+        now,
+    )
+    .await
 }
 
 async fn insert_unified_audit(
     connection: &mut SqliteConnection,
     job: &ProcessingJob,
     action: &str,
-    actor_id: Option<Uuid>,
+    actor: AuditActor,
     details: serde_json::Value,
     occurred_at: DateTime<Utc>,
 ) -> Result<(), ProcessingRepositoryError> {
-    let actor_id = actor_id.unwrap_or_else(|| job.created_by());
     let result = if action.contains("failed") || action.contains("retry") {
         AuditResult::Failed
-    } else if action.contains("cancel") {
+    } else if action == "processing_cancelled" {
         AuditResult::Cancelled
     } else {
         AuditResult::Succeeded
@@ -1954,14 +2022,7 @@ async fn insert_unified_audit(
     let event = AuditEvent::new(
         Uuid::now_v7(),
         job.tenant_id(),
-        AuditActor {
-            actor_type: if actor_id == job.created_by() {
-                AuditActorType::User
-            } else {
-                AuditActorType::Worker
-            },
-            actor_id,
-        },
+        actor,
         action,
         resource,
         Uuid::now_v7(),
@@ -2235,7 +2296,7 @@ impl ProcessingExecutionUnitOfWork for SqliteProcessingStore {
             &mut connection,
             &job,
             "step_started",
-            None,
+            AuditActor::worker(job.tenant_id(), &fence.worker_id),
             serde_json::json!({"step": expected_step.as_str()}),
             now,
         )
@@ -2266,10 +2327,10 @@ impl ProcessingExecutionUnitOfWork for SqliteProcessingStore {
             )
             .map_err(|_| ProcessingRepositoryError::LeaseLost)?;
             save_job_fenced(&mut connection, &job, expected, fence, now).await?;
-            insert_processing_outbox(
+            record_processing_cancelled(
                 &mut connection,
                 &job,
-                "document.processing.cancelled.v1",
+                None,
                 serde_json::json!({"step": completed_step.as_str()}),
                 now,
             )
@@ -2318,7 +2379,7 @@ impl ProcessingExecutionUnitOfWork for SqliteProcessingStore {
             &mut connection,
             &job,
             "step_completed",
-            None,
+            AuditActor::worker(job.tenant_id(), &fence.worker_id),
             serde_json::json!({"step": completed_step.as_str()}),
             now,
         )
@@ -2389,27 +2450,26 @@ impl ProcessingExecutionUnitOfWork for SqliteProcessingStore {
             now,
         )
         .await?;
-        insert_processing_outbox(
-            &mut connection,
-            &job,
-            if matches!(&disposition, ProcessingFailureDisposition::Retry { .. }) {
-                "document.processing.retry-scheduled.v1"
-            } else if job.status() == ProcessingJobStatus::Cancelled {
-                "document.processing.cancelled.v1"
-            } else if job.status() == ProcessingJobStatus::Failed {
-                "document.processing.failed.v1"
-            } else {
-                "document.processing.step-completed.v1"
-            },
-            serde_json::json!({"step": step.as_str(), "failure_code": failure.code, "disposition": format!("{disposition:?}")}),
-            now,
-        )
-        .await?;
+        let details = serde_json::json!({
+            "step": step.as_str(),
+            "failure_code": failure.code,
+            "disposition": format!("{disposition:?}"),
+        });
+        if job.status() == ProcessingJobStatus::Cancelled {
+            record_processing_cancelled(&mut connection, &job, None, details, now).await?;
+        } else {
+            let event = match job.status() {
+                ProcessingJobStatus::Queued => "document.processing.retry-scheduled.v1",
+                ProcessingJobStatus::Failed => "document.processing.failed.v1",
+                _ => return Err(ProcessingRepositoryError::Failed),
+            };
+            insert_processing_outbox(&mut connection, &job, event, details, now).await?;
+        }
         insert_processing_audit(
             &mut connection,
             &job,
             "step_failed",
-            None,
+            AuditActor::worker(job.tenant_id(), &fence.worker_id),
             serde_json::json!({"step": step.as_str()}),
             now,
         )
@@ -2517,7 +2577,7 @@ impl ProcessingExecutionUnitOfWork for SqliteProcessingStore {
             &mut connection,
             &job,
             "ai_task_enqueued",
-            None,
+            AuditActor::worker(job.tenant_id(), &fence.worker_id),
             serde_json::json!({"task_id": task.id}),
             now,
         )
@@ -2605,7 +2665,7 @@ impl ProcessingExecutionUnitOfWork for SqliteProcessingStore {
             &mut connection,
             &job,
             "ai_task_completed",
-            None,
+            AuditActor::worker(job.tenant_id(), &completion.fence.worker_id),
             serde_json::json!({"task_id": completion.task_id, "candidate_id": candidate_id}),
             now,
         )
@@ -2668,8 +2728,12 @@ impl ProcessingExecutionUnitOfWork for SqliteProcessingStore {
         let Some(mut job) = load_job_for_update(&mut connection, tenant_id, job_id).await? else {
             return Err(ProcessingRepositoryError::NotFound);
         };
+        if job.status() != ProcessingJobStatus::WaitingForAi || job.cancel_requested_at().is_some()
+        {
+            return Err(ProcessingRepositoryError::LeaseLost);
+        }
         if status == "failed" || status == "cancelled" {
-            sqlx::query("UPDATE document_processing_jobs SET status = ?1, cancel_requested_at = CASE WHEN ?1 = 'cancelled' THEN COALESCE(cancel_requested_at, ?2) ELSE cancel_requested_at END, failure_code = ?3, failure_message = ?4, lease_owner = NULL, lease_token = NULL, lease_expires_at = NULL, version = version + 1, updated_at = ?2 WHERE tenant_id = ?5 AND id = ?6 AND status = 'waiting_for_ai'")
+            let transitioned = sqlx::query("UPDATE document_processing_jobs SET status = ?1, cancel_requested_at = CASE WHEN ?1 = 'cancelled' THEN COALESCE(cancel_requested_at, ?2) ELSE cancel_requested_at END, failure_code = ?3, failure_message = ?4, lease_owner = NULL, lease_token = NULL, lease_expires_at = NULL, version = version + 1, updated_at = ?2 WHERE tenant_id = ?5 AND id = ?6 AND status = 'waiting_for_ai'")
                 .bind(status)
                 .bind(now.to_rfc3339())
                 .bind(&failure.code)
@@ -2679,21 +2743,25 @@ impl ProcessingExecutionUnitOfWork for SqliteProcessingStore {
                 .execute(&mut *connection)
                 .await
                 .map_err(map_sql_error)?;
+            if transitioned.rows_affected() != 1 {
+                return Err(ProcessingRepositoryError::LeaseLost);
+            }
             job = load_job_for_update(&mut connection, tenant_id, job_id)
                 .await?
                 .ok_or(ProcessingRepositoryError::NotFound)?;
-            insert_processing_outbox(
-                &mut connection,
-                &job,
-                if status == "cancelled" {
-                    "document.processing.cancelled.v1"
-                } else {
-                    "document.processing.failed.v1"
-                },
-                serde_json::json!({"task_id": task_id, "failure_code": failure.code}),
-                now,
-            )
-            .await?;
+            let details = serde_json::json!({"task_id": task_id, "failure_code": failure.code});
+            if job.status() == ProcessingJobStatus::Cancelled {
+                record_processing_cancelled(&mut connection, &job, None, details, now).await?;
+            } else {
+                insert_processing_outbox(
+                    &mut connection,
+                    &job,
+                    "document.processing.failed.v1",
+                    details,
+                    now,
+                )
+                .await?;
+            }
         } else {
             insert_processing_outbox(
                 &mut connection,
@@ -2708,7 +2776,7 @@ impl ProcessingExecutionUnitOfWork for SqliteProcessingStore {
             &mut connection,
             &job,
             "ai_task_failed",
-            None,
+            AuditActor::worker(job.tenant_id(), &fence.worker_id),
             serde_json::json!({"task_id": task_id, "failure_code": failure.code, "status": status}),
             now,
         )
@@ -2771,7 +2839,7 @@ impl ProcessingExecutionUnitOfWork for SqliteProcessingStore {
             &mut connection,
             &job,
             "candidate_waiting_for_review",
-            None,
+            AuditActor::worker(job.tenant_id(), &fence.worker_id),
             serde_json::json!({"candidate_id": candidate.id()}),
             now,
         )
@@ -2906,7 +2974,7 @@ impl ProcessingExecutionUnitOfWork for SqliteProcessingStore {
                 &mut connection,
                 &job,
                 "review_finalized",
-                Some(command.review.reviewer_id),
+                AuditActor::user(command.review.reviewer_id),
                 serde_json::json!({"review_id": command.review.id, "decision": command.review.decision.as_str()}),
                 now,
             )
@@ -2937,52 +3005,8 @@ impl ProcessingExecutionUnitOfWork for SqliteProcessingStore {
         requested_by: Uuid,
         now: DateTime<Utc>,
     ) -> Result<ProcessingJob, ProcessingRepositoryError> {
-        let mut connection = begin_immediate(&self.pool).await?;
-        let Some(mut job) = load_job_for_update(&mut connection, tenant_id, job_id).await? else {
-            return Err(ProcessingRepositoryError::NotFound);
-        };
-        if job.status().is_terminal() {
-            commit_immediate(&mut connection).await?;
-            return Ok(job);
-        }
-        if job.cancel_requested_at().is_some() {
-            commit_immediate(&mut connection).await?;
-            return Ok(job);
-        }
-        let expected = job.aggregate_version().value();
-        job.request_cancel(now)
-            .map_err(|_| ProcessingRepositoryError::Failed)?;
-        if job.status() == ProcessingJobStatus::WaitingForAi {
-            job.cancel(None, now)
-                .map_err(|_| ProcessingRepositoryError::Failed)?;
-            sqlx::query("UPDATE document_ai_tasks SET status = 'cancelled', cancel_requested_at = COALESCE(cancel_requested_at, ?1), lease_owner = NULL, lease_token = NULL, lease_expires_at = NULL, updated_at = ?1 WHERE tenant_id = ?2 AND job_id = ?3 AND status IN ('queued', 'running')")
-                .bind(now.to_rfc3339())
-                .bind(tenant_id.to_string())
-                .bind(job_id.to_string())
-                .execute(&mut *connection)
-                .await
-                .map_err(map_sql_error)?;
-        }
-        save_job_without_fence(&mut connection, &job, expected).await?;
-        insert_processing_outbox(
-            &mut connection,
-            &job,
-            "document.processing.cancelled.v1",
-            serde_json::json!({"requested_by": requested_by}),
-            now,
-        )
-        .await?;
-        insert_processing_audit(
-            &mut connection,
-            &job,
-            "processing_cancelled",
-            Some(requested_by),
-            serde_json::json!({}),
-            now,
-        )
-        .await?;
-        commit_immediate(&mut connection).await?;
-        Ok(job)
+        self.cancel_in_transaction(tenant_id, job_id, Some(requested_by), now)
+            .await
     }
 
     async fn heartbeat_job(
@@ -3034,25 +3058,15 @@ impl ProcessingExecutionUnitOfWork for SqliteProcessingStore {
         )
         .map_err(|_| ProcessingRepositoryError::LeaseLost)?;
         save_job_fenced(&mut connection, &job, expected, fence, now).await?;
-        let cancelled = job.status() == ProcessingJobStatus::Cancelled;
-        insert_processing_audit(
-            &mut connection,
-            &job,
-            if cancelled {
-                "processing_cancelled"
-            } else {
-                "job_released"
-            },
-            None,
-            serde_json::json!({}),
-            now,
-        )
-        .await?;
-        if cancelled {
-            insert_processing_outbox(
+        if job.status() == ProcessingJobStatus::Cancelled {
+            record_processing_cancelled(&mut connection, &job, None, serde_json::json!({}), now)
+                .await?;
+        } else {
+            insert_processing_audit(
                 &mut connection,
                 &job,
-                "document.processing.cancelled.v1",
+                "job_released",
+                AuditActor::worker(job.tenant_id(), &fence.worker_id),
                 serde_json::json!({}),
                 now,
             )
@@ -3088,11 +3102,21 @@ impl ProcessingExecutionUnitOfWork for SqliteProcessingStore {
                     &mut connection,
                     &job,
                     "job_reclaimed",
-                    None,
+                    AuditActor::SYSTEM,
                     serde_json::json!({}),
                     now,
                 )
                 .await?;
+                if job.status() == ProcessingJobStatus::Cancelled {
+                    record_processing_cancelled(
+                        &mut connection,
+                        &job,
+                        None,
+                        serde_json::json!({}),
+                        now,
+                    )
+                    .await?;
+                }
                 reclaimed = reclaimed.saturating_add(1);
             }
         }
@@ -3262,11 +3286,18 @@ impl ProcessingRepairPort for SqliteProcessingStore {
         &self,
         command: &RepairCommand,
     ) -> Result<RepairPreview, RepairError> {
-        self.preview_processing_repair(command, "reconcile completed AI task", |job| {
-            job.status() == ProcessingJobStatus::WaitingForAi
-                && job.current_step() == ProcessingStepKind::ExtractFields
-        })
-        .await
+        let mut preview = self
+            .preview_processing_repair_with(
+                command,
+                "reconcile completed AI task",
+                has_matching_local_ai_completion,
+            )
+            .await?;
+        preview.preconditions.push(
+            "a successful extraction for this job has a local candidate matching the content revision"
+                .to_string(),
+        );
+        Ok(preview)
     }
 
     async fn verify_repair(
@@ -3404,7 +3435,7 @@ impl ProcessingRepairPort for SqliteProcessingStore {
             &mut connection,
             &job,
             "repair_review_reconciled",
-            Some(command.requested_by),
+            AuditActor::user(command.requested_by),
             serde_json::json!({ "decision": decision }),
             context.now,
         )
@@ -3530,7 +3561,7 @@ impl ProcessingRepairPort for SqliteProcessingStore {
             &mut connection,
             &job,
             "ai_task_requeued",
-            Some(command.requested_by),
+            AuditActor::user(command.requested_by),
             serde_json::json!({"task_id": task_id}),
             context.now,
         )
@@ -3677,7 +3708,7 @@ impl ProcessingRepairPort for SqliteProcessingStore {
             &mut connection,
             &job,
             "processing_step_projection_rebuilt",
-            Some(command.requested_by),
+            AuditActor::user(command.requested_by),
             serde_json::json!({"step":"await_review"}),
             context.now,
         )
@@ -3715,27 +3746,8 @@ impl ProcessingRepairPort for SqliteProcessingStore {
             .target
             .expected_resource_version
             .is_some_and(|expected| expected != before)
-            || job.status() != ProcessingJobStatus::WaitingForAi
-            || job.current_step() != ProcessingStepKind::ExtractFields
+            || !has_matching_local_ai_completion(&mut connection, &job).await?
         {
-            return Err(RepairError::Conflict);
-        }
-        let candidate = sqlx::query_scalar::<_, String>(
-            "SELECT c.payload FROM document_ai_tasks a JOIN document_extraction_candidates c ON c.id=a.output_candidate_id AND c.tenant_id=a.tenant_id WHERE a.tenant_id=?1 AND a.job_id=?2 AND a.status='succeeded' ORDER BY a.updated_at DESC LIMIT 1",
-        )
-        .bind(command.tenant_id.to_string())
-        .bind(command.target.uuid()?.to_string())
-        .fetch_optional(&mut *connection)
-        .await
-        .map_err(|_| RepairError::Persistence)?
-        .ok_or(RepairError::Conflict)?;
-        let candidate: Value =
-            serde_json::from_str(&candidate).map_err(|_| RepairError::Conflict)?;
-        let candidate_revision = candidate
-            .get("content_revision")
-            .and_then(Value::as_i64)
-            .ok_or(RepairError::Conflict)?;
-        if candidate_revision != job.document_content_revision() {
             return Err(RepairError::Conflict);
         }
         let updated = sqlx::query("UPDATE document_processing_jobs SET status='queued',current_step='validate_candidate',next_attempt_at=?1,lease_owner=NULL,lease_token=NULL,lease_expires_at=NULL,version=version+1,updated_at=?1 WHERE tenant_id=?2 AND id=?3 AND status='waiting_for_ai' AND current_step='extract_fields' AND version=?4")
@@ -3769,7 +3781,7 @@ impl ProcessingRepairPort for SqliteProcessingStore {
             &mut connection,
             &job,
             "ai_completion_reconciled",
-            Some(command.requested_by),
+            AuditActor::user(command.requested_by),
             serde_json::json!({"step":"validate_candidate"}),
             context.now,
         )
@@ -3785,6 +3797,30 @@ impl ProcessingRepairPort for SqliteProcessingStore {
             RepairOutcome::Succeeded,
         ))
     }
+}
+
+async fn has_matching_local_ai_completion(
+    connection: &mut SqliteConnection,
+    job: &ProcessingJob,
+) -> Result<bool, RepairError> {
+    if job.status() != ProcessingJobStatus::WaitingForAi
+        || job.current_step() != ProcessingStepKind::ExtractFields
+    {
+        return Ok(false);
+    }
+    let candidate = sqlx::query_scalar::<_, String>(
+            "SELECT c.payload FROM document_ai_tasks a JOIN document_extraction_candidates c ON c.id=a.output_candidate_id AND c.tenant_id=a.tenant_id AND c.job_id=a.job_id WHERE a.tenant_id=?1 AND a.job_id=?2 AND a.status='succeeded' AND a.step_kind='extract_fields' ORDER BY a.updated_at DESC LIMIT 1",
+        )
+        .bind(job.tenant_id().to_string())
+        .bind(job.id().to_string())
+        .fetch_optional(connection)
+        .await
+        .map_err(|_| RepairError::Persistence)?;
+    let candidate = candidate.and_then(|payload| serde_json::from_str::<Value>(&payload).ok());
+    Ok(
+        candidate.and_then(|payload| payload.get("content_revision").and_then(Value::as_i64))
+            == Some(job.document_content_revision()),
+    )
 }
 
 fn repair_result(
