@@ -76,7 +76,7 @@ pub struct AiWorkerConfig {
 /// Plaintext HTTP to RFC1918 addresses additionally requires the explicit
 /// `allow_private_http` opt-in, which stays fail-closed (default off) in every
 /// environment.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct AiProviderConfig {
     #[serde(default)]
     pub mode: AiProviderMode,
@@ -100,6 +100,19 @@ pub struct AiProviderConfig {
     /// closed at provider build time.
     #[serde(default)]
     pub allow_private_http: bool,
+}
+
+// SecretUrl redacts selected URL parts, but even a valid path can contain
+// routing credentials. Only include operational controls in diagnostics.
+impl std::fmt::Debug for AiProviderConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AiProviderConfig")
+            .field("mode", &self.mode)
+            .field("request_timeout_secs", &self.request_timeout_secs)
+            .field("max_output_tokens", &self.max_output_tokens)
+            .field("allow_private_http", &self.allow_private_http)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for AiProviderConfig {
@@ -341,6 +354,37 @@ mod tests {
             },
             ai_provider: AiProviderConfig::default(),
         }
+    }
+
+    #[test]
+    fn provider_debug_omits_endpoint_and_key_even_inside_worker(
+    ) -> Result<(), runtime_config::SecretUrlParseError> {
+        let mut worker = production_config();
+        worker.ai_provider.mode = AiProviderMode::Real;
+        let diagnostics = |c: &AiWorkerConfig| {
+            let provider = &c.ai_provider;
+            [
+                format!("{provider:?}"),
+                format!("{provider:#?}"),
+                format!("{c:?}"),
+                format!("{c:#?}"),
+            ]
+        };
+        let safe = diagnostics(&worker);
+        assert!(safe[0].contains("Real"));
+        for endpoint in [
+            "https://provider.example.test/private-route/v1",
+            "https://user:pass@provider.example.test/private-route?v=opaque#fragment",
+        ] {
+            worker.ai_provider.base_url = Some(SecretUrl::parse(endpoint)?);
+            worker.ai_provider.api_key = Some(Secret::new("synthetic-key".into()));
+            assert!(diagnostics(&worker) == safe);
+            assert_eq!(
+                worker.ai_provider.base_url.as_ref().map(SecretUrl::expose),
+                Some(endpoint)
+            );
+        }
+        Ok(())
     }
 
     #[test]
