@@ -15,7 +15,7 @@ RUN cargo build --locked --release \
     --bin migration \
     --bin agent-adapter
 
-FROM cgr.dev/chainguard/wolfi-base@sha256:cc7d4006ee760d035bbfb8475cabbed324d2ee400bfce8972742a318608d31fd AS runtime
+FROM cgr.dev/chainguard/wolfi-base@sha256:08fde33c72c0d405d41a7176291e445d12572ce9adc8fe494aa0be6e92f826a5 AS runtime
 
 RUN adduser -D -s /sbin/nologin appuser
 

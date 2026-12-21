@@ -172,7 +172,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
-      MINIO_IMAGE: cgr.dev/chainguard/minio@sha256:b76ffa2ab2e8ce1e2616995370c6c512c8acca40643f3c4240be6b1a67ae504c
+      MINIO_IMAGE: cgr.dev/chainguard/minio@sha256:c20251e189233dc49ed79646784d8ffa01ce5571f9a77754d2a53af0447ab904
       DATABASE_URL: postgres://postgres:postgres@localhost:5432/business_platform
     steps:
       - uses: actions/checkout@v4
@@ -310,7 +310,10 @@ jobs:
       - name: Verify recovery and cancellation on dedicated databases
         run: |
           set -euo pipefail
-          for db in bp_request_disposable bp_repair_disposable bp_cancel_disposable bp_fault_disposable; do
+          # claim_next considers every tenant. Each independent worker suite
+          # needs its own queue, including after expired leases are reclaimed.
+          for db in bp_request_disposable bp_repair_disposable bp_cancel_disposable bp_fault_disposable \
+                    bp_revision_disposable bp_worker_disposable bp_process_disposable; do
             PGPASSWORD=postgres createdb -h 127.0.0.1 -U postgres "$db"
             DATABASE_URL="postgres://postgres:postgres@127.0.0.1:5432/$db" cargo run --locked -p migration -- --backend postgres up
           done
@@ -358,7 +361,8 @@ jobs:
           cargo test -p object-storage --lib --all-features
           cargo test -p object-storage --test minio_contract --all-features -- --include-ignored --test-threads=1
           cargo test -p business-api --test documents_postgres --all-features -- --include-ignored --test-threads=1
-          cargo test -p business-api --test plan_0008_postgres_minio --all-features -- --include-ignored --test-threads=1
+          DATABASE_URL=postgres://postgres:postgres@127.0.0.1:5432/bp_revision_disposable \
+            cargo test -p business-api --test plan_0008_postgres_minio --all-features -- --include-ignored --test-threads=1
           cargo test -p business-api --test e2e_admin_bootstrap_postgres --all-features -- --include-ignored --test-threads=1
           cargo test -p ai-worker --all-features
           cargo test -p business-worker --all-features
@@ -366,8 +370,10 @@ jobs:
           PLAN0017_TEST_BUSINESS_WORKER_BIN="$PWD/target/debug/business-worker" PLAN0017_TEST_BUSINESS_CLI_BIN="$PWD/target/debug/business-cli" PLAN0017_TEST_AGENT_ADAPTER_BIN="$PWD/target/debug/agent-adapter" cargo test -p business-api --test contract_http --all-features real_inline_worker_review_apply_and_sign -- --include-ignored --test-threads=1
           PGPASSWORD=postgres createdb -h localhost -U postgres bp_contract_combined
           DATABASE_URL=postgres://postgres:postgres@localhost:5432/bp_contract_combined PLAN0017_TEST_BUSINESS_WORKER_BIN="$PWD/target/debug/business-worker" PLAN0017_TEST_AI_WORKER_BIN="$PWD/target/debug/ai-worker" PLAN0017_TEST_BUSINESS_CLI_BIN="$PWD/target/debug/business-cli" PLAN0017_TEST_AGENT_ADAPTER_BIN="$PWD/target/debug/agent-adapter" cargo test -p business-api --test contract_http --all-features real_postgres_minio_separate_workers_review_apply_and_sign -- --include-ignored --test-threads=1
-          cargo test -p business-worker --test postgres_minio_processing --all-features -- --include-ignored --test-threads=1
-          bash scripts/test-postgres-minio-multiprocess.sh
+          DATABASE_URL=postgres://postgres:postgres@127.0.0.1:5432/bp_worker_disposable \
+            cargo test -p business-worker --test postgres_minio_processing --all-features -- --include-ignored --test-threads=1
+          DATABASE_URL=postgres://postgres:postgres@127.0.0.1:5432/bp_process_disposable \
+            bash scripts/test-postgres-minio-multiprocess.sh
       - name: Backup/restore drill selftest (path guards, cleanup ownership)
         run: DRILL_SELFTEST=1 bash deploy/operations/drill-backup-restore.sh
       - name: Backup/restore drill (PostgreSQL + MinIO, unique drill-owned targets)

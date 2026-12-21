@@ -38,15 +38,13 @@ async fn setup(pool: &PgPool) -> (Uuid, Uuid, Uuid, ObjectKey) {
 }
 
 #[tokio::test]
-#[ignore = "requires PostgreSQL, migrations, and MinIO"]
+#[ignore = "requires a dedicated PostgreSQL database, migrations, and MinIO"]
 #[allow(clippy::too_many_lines)]
 async fn postgres_minio_processing_adapter_round_trip() {
-    let url = std::env::var("DATABASE_URL").unwrap_or_else(|_| {
-        "postgres://postgres:postgres@localhost:5432/business_platform".to_string()
-    });
+    let url = std::env::var("DATABASE_URL").expect("set DATABASE_URL to an isolated test database");
     let pool = PgPool::connect(&url)
         .await
-        .unwrap_or_else(|error| panic!("PostgreSQL connection failed url={url}: {error:?}"));
+        .unwrap_or_else(|_| panic!("PostgreSQL connection failed"));
     let endpoint =
         std::env::var("MINIO_ENDPOINT").unwrap_or_else(|_| "http://127.0.0.1:9000".to_string());
     let access_key = std::env::var("MINIO_ACCESS_KEY").unwrap_or_else(|_| "minioadmin".to_string());
@@ -62,9 +60,7 @@ async fn postgres_minio_processing_adapter_round_trip() {
             "text/plain",
         )
         .await
-        .unwrap_or_else(|error| {
-            panic!("MinIO put_object failed tenant={tenant} object_key={object_key:?}: {error:?}")
-        });
+        .unwrap_or_else(|_| panic!("MinIO put_object failed tenant={tenant} document={document}"));
     let store = PostgresProcessingStore::new(pool.clone());
     let now = Utc::now() - Duration::seconds(1);
     let job = ProcessingJob::queue(
@@ -90,6 +86,11 @@ async fn postgres_minio_processing_adapter_round_trip() {
         .await
         .unwrap_or_else(|error| panic!("infrastructure operation failed tenant={tenant} job_id={} stage=postgres_minio_round_trip: {error:?}", job.id()))
         .unwrap_or_else(|| panic!("infrastructure claim returned no item tenant={tenant} job_id={} stage=postgres_minio_round_trip", job.id()));
+    assert_eq!(
+        claimed.job.id(),
+        job.id(),
+        "use an isolated processing queue"
+    );
     let bytes = storage
         .get_object(&object_key)
         .await
@@ -202,6 +203,11 @@ async fn postgres_minio_processing_adapter_round_trip() {
         .await
         .unwrap_or_else(|error| panic!("infrastructure operation failed tenant={tenant} job_id={} stage=postgres_minio_round_trip: {error:?}", job.id()))
         .unwrap_or_else(|| panic!("infrastructure claim returned no item tenant={tenant} job_id={} stage=postgres_minio_round_trip", job.id()));
+    assert_eq!(
+        candidate_claim.job.id(),
+        job.id(),
+        "use an isolated processing queue"
+    );
     let candidate_fence = ExecutionFence::new(
         "minio-worker-2",
         candidate_claim.lease_token,

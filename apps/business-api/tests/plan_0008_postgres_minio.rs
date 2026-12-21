@@ -212,7 +212,7 @@ async fn response_json(response: axum::response::Response) -> serde_json::Value 
 }
 
 #[tokio::test]
-#[ignore = "requires real PostgreSQL, PLAN-0008 migrations, and MinIO"]
+#[ignore = "requires dedicated PostgreSQL, PLAN-0008 migrations, and MinIO"]
 async fn plan_0008_postgres_minio_multipart_upload_is_idempotent() {
     let pool = pool().await;
     let storage: Arc<dyn ObjectStorageClient> = Arc::new(storage());
@@ -313,7 +313,7 @@ async fn plan_0008_postgres_minio_multipart_upload_is_idempotent() {
 }
 
 #[tokio::test]
-#[ignore = "requires real PostgreSQL, PLAN-0008 migrations, and MinIO"]
+#[ignore = "requires dedicated PostgreSQL, PLAN-0008 migrations, and MinIO"]
 async fn plan_0008_postgres_minio_revision_evidence_contract() {
     let pool = pool().await;
     let storage = storage();
@@ -557,6 +557,11 @@ async fn plan_0008_postgres_minio_revision_evidence_contract() {
         .await
         .expect("job claim")
         .expect("job must be claimable");
+    assert_eq!(
+        claimed.job.id(),
+        job.id(),
+        "use an isolated processing queue"
+    );
     let fence = ExecutionFence::new(
         "plan-0008-retry-worker",
         claimed.lease_token.clone(),

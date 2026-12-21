@@ -40,6 +40,8 @@
 
 `Down` 保留数据。仅当确定可以清空本项目开发卷时，执行 `./scripts/dev-infra.ps1 -Action Reset -ConfirmReset`。开发栈的项目名固定为 `business-platform-dev`。它使用本机端口 3000、4222、5432、8222、9000、9001，内置凭据只适合本机。API 就绪地址为 `http://127.0.0.1:3000/health/ready`。只需基础设施时可单独使用 `deploy/dev/compose.yml`。带控制台和 Worker 的演示使用 `scripts/demo-up.ps1`。三者端口有重叠，请先停止已运行的栈。
 
+本地开发栈显式配置了开发令牌、租户、用户和主体，可在没有外部身份提供方时启动。关闭开发认证后必须配置 OIDC 签发方。生产环境禁止开发认证和开发身份，必须配置 HTTPS 签发方及预期受众。
+
 ## 权威文档
 
 文档入口为 [docs/README.md](docs/README.md)。核心文档包括：
