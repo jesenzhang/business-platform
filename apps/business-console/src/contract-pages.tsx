@@ -2,6 +2,7 @@ import { useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { Badge } from '@astryxdesign/core/Badge'
+import { Banner } from '@astryxdesign/core/Banner'
 import { Button } from '@astryxdesign/core/Button'
 import { Card } from '@astryxdesign/core/Card'
 import { Collapsible } from '@astryxdesign/core/Collapsible'
@@ -15,13 +16,14 @@ import { Table, proportional } from '@astryxdesign/core/Table'
 import { Text } from '@astryxdesign/core/Text'
 import { TextInput } from '@astryxdesign/core/TextInput'
 import { VStack } from '@astryxdesign/core/VStack'
+import { ApiError } from './api'
 import { Empty, ErrorState, Loading, PageHeader } from './components'
 import {
   createContract, getContract, listContracts, listContractVersions, updateContract,
   type Amount, type ContractFields, type ContractFilter, type ContractStatus, type ContractSummary, type ContractVersion, type Field,
 } from './contract-api'
 import { ContractSource, SourcePreview, SignatureAction } from './contract-workflow'
-import { fieldLabels, formatField, useCommandKey } from './contract-ui'
+import { applicationForVersion, fieldLabels, formatField, signatureForVersion, useCommandKey } from './contract-ui'
 
 const statuses = [
   { value: 'all', label: 'All statuses' },
@@ -109,7 +111,10 @@ function ContractStatusBadge({ status }: { status: ContractStatus }) {
   return <Badge label={status === 'signed' ? 'Signed' : 'Draft'} />
 }
 
-function ContractForm({ current, onClose }: { current?: ContractVersion; onClose: () => void }) {
+function ContractForm({ current, latestRevision, onClose }: {
+  current?: ContractVersion; latestRevision?: number; onClose: () => void
+}) {
+  const stale = current && latestRevision !== current.aggregate_version
   const navigate = useNavigate()
   const cache = useQueryClient()
   const commandKey = useCommandKey()
@@ -128,6 +133,11 @@ function ContractForm({ current, onClose }: { current?: ContractVersion; onClose
       const body = { ...fields, organization_unit_id: organization.trim() }
       return createContract(body, commandKey(body))
     },
+    onError: (error) => {
+      if (current && error instanceof ApiError && error.status === 409) {
+        void cache.invalidateQueries({ queryKey: ['contract', current.contract_id] })
+      }
+    },
     onSuccess: (saved) => {
       void cache.invalidateQueries({ queryKey: ['contracts'] })
       void cache.invalidateQueries({ queryKey: ['contract', saved.contract_id] })
@@ -138,12 +148,14 @@ function ContractForm({ current, onClose }: { current?: ContractVersion; onClose
   return <Card padding={5}>
     <form onSubmit={(event) => {
       event.preventDefault()
-      if (mutation.isPending || !title.trim() || (!current && !organization.trim())) return
+      if (stale || mutation.isPending || !title.trim() || (!current && !organization.trim())) return
       mutation.mutate({ title: title.trim(), amount: value.trim() ? { value: value.trim(), currency } : null,
         effective_on: effective || null, expires_on: expires || null })
     }}>
       <VStack gap={4}>
         <Heading level={2}>{current ? 'Edit draft' : 'New contract'}</Heading>
+        {stale && <Banner status="warning" role="alert" title="This draft is out of date"
+          description={`You started on revision ${current.aggregate_version}. The record is now at revision ${latestRevision}. Copy any changes you want to keep, then cancel and reopen the draft.`} />}
         <fieldset disabled={mutation.isPending} className="min-w-0">
           <Grid columns={{ minWidth: 220, max: 2 }} gap={3}>
             {!current && <TextInput label="Organization unit ID" isRequired value={organization} onChange={setOrganization} />}
@@ -155,10 +167,10 @@ function ContractForm({ current, onClose }: { current?: ContractVersion; onClose
             <TextInput label="Expiry date (YYYY-MM-DD)" value={expires} onChange={setExpires} />
           </Grid>
         </fieldset>
-        {mutation.error && <ErrorState error={mutation.error} />}
+        {!stale && mutation.error && <Banner status="error" role="alert" title="Could not save draft" description={mutation.error.message} />}
         <HStack gap={2} wrap="wrap">
-          <Button label="Cancel" variant="secondary" isDisabled={mutation.isPending} onClick={onClose} />
-          <Button label={current ? 'Save draft' : 'Create draft'} type="submit" variant="primary" isLoading={mutation.isPending} />
+          <Button label="Cancel" type="button" variant="secondary" isDisabled={mutation.isPending} onClick={onClose} />
+          <Button label={current ? 'Save draft' : 'Create draft'} type="submit" variant="primary" isDisabled={!!stale} isLoading={mutation.isPending} />
         </HStack>
       </VStack>
     </form>
@@ -176,6 +188,8 @@ function ContractRecord({ id }: { id: string }) {
   if (query.isPending) return <Loading />
   if (query.isError) return <ErrorState error={query.error} />
   const record = query.data
+  const signature = signatureForVersion(record)
+  const application = applicationForVersion(record)
   return <VStack gap={4}>
     <Link href="/contracts">All contracts</Link>
     <PageHeader title={record.fields.title} description={`Version ${record.version_no} · record revision ${record.aggregate_version}`}
@@ -184,14 +198,15 @@ function ContractRecord({ id }: { id: string }) {
       <VStack gap={3}>
         <Heading level={2}>Official fields</Heading>
         <Fields version={record} />
-        {record.signature && <Text>Signed {new Date(record.signature.signed_at).toLocaleString()} by {record.signature.signed_by}</Text>}
+        {application && <Text>Candidate applied to version {record.version_no} · {application.labels}</Text>}
+        {signature && <Text>Signature recorded for version {record.version_no} by {signature.signed_by} on {new Date(signature.signed_at).toLocaleString()}</Text>}
         {record.status === 'draft' && <HStack gap={2} wrap="wrap">
-          <Button label="Edit draft" variant="secondary" onClick={() => setEdit(record)} />
+          <Button label="Edit draft" variant="secondary" isDisabled={!!edit} onClick={() => setEdit((open) => open ?? record)} />
           {record.source && record.linked_source?.revision_id === record.source.revision_id && <SignatureAction record={record} />}
         </HStack>}
       </VStack>
     </Card>
-    {edit && record.status === 'draft' && <ContractForm current={edit} onClose={() => setEdit(undefined)} />}
+    {edit && record.status === 'draft' && <ContractForm current={edit} latestRevision={record.aggregate_version} onClose={() => setEdit(undefined)} />}
     <ContractSource record={record} />
     <ContractHistory id={id} />
   </VStack>
@@ -213,17 +228,26 @@ function ContractHistory({ id }: { id: string }) {
       <Heading level={2}>Version history</Heading>
       {query.isPending && <Loading />}
       {query.error && <ErrorState error={query.error} />}
-      {query.data?.items.map((version) => <Collapsible key={version.version_no} defaultIsOpen={false}
-        trigger={`Version ${version.version_no} · ${version.fields.title} · ${new Date(version.recorded_at).toLocaleDateString()}`}>
-        <VStack gap={3}>
-          <Fields version={version} />
-          {version.candidate && <Text>Candidate {version.candidate.candidate_id} · review {version.candidate.review_id}</Text>}
-          {version.source && <SourcePreview contractId={id} source={version.source} />}
-        </VStack>
-      </Collapsible>)}
+      {query.isSuccess && query.data.items.map((version) => {
+        const signature = signatureForVersion(version)
+        const application = applicationForVersion(version)
+        const label = `Version ${version.version_no} · ${version.fields.title} · ${new Date(version.recorded_at).toLocaleDateString()}`
+          + (application ? ` · Candidate applied: ${application.labels}` : '')
+        return <Collapsible key={version.version_no} defaultIsOpen={false}
+          trigger={signature ? `Signature recorded · ${label}` : label}>
+          <VStack gap={3}>
+            {signature && <Text>Recorded by {signature.signed_by} on {new Date(signature.signed_at).toLocaleString()}</Text>}
+            <Fields version={version} />
+            {application && <Text className="break-all">
+              Candidate {application.candidate_id} · revision {application.candidate_version} · review {application.review_id}
+            </Text>}
+            {version.source && <SourcePreview contractId={id} source={version.source} />}
+          </VStack>
+        </Collapsible>
+      })}
       <HStack gap={2} wrap="wrap">
         {cursor && <Button label="Newest versions" variant="secondary" onClick={() => setCursor(undefined)} />}
-        {query.data?.next_cursor && <Button label="Older versions" variant="secondary" onClick={() => setCursor(query.data?.next_cursor ?? undefined)} />}
+        {query.isSuccess && query.data.next_cursor && <Button label="Older versions" variant="secondary" onClick={() => setCursor(query.data?.next_cursor ?? undefined)} />}
       </HStack>
     </VStack>
   </Card>

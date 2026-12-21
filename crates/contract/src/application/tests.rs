@@ -984,3 +984,144 @@ async fn create_idempotency_checks_scope_and_fingerprint() -> Result<(), Error> 
     assert_eq!(store.state()?.versions.len(), 1);
     Ok(())
 }
+
+// Rehearsal evidence only: measure completeness of observed event intents, not
+// application of out-of-order facts. No broker, Inbox or receiver is simulated.
+#[tokio::test]
+async fn migration_event_identity_survives_reordered_delivery_and_command_replay(
+) -> Result<(), Error> {
+    let actor = subject(1, 2)?;
+    let (owners, candidate) = owners()?;
+    let store = Store::default();
+    let app = ContractService::new(store.clone(), owners);
+    let id = create_and_link(&app, &actor).await?;
+
+    let mut replays = Vec::new();
+    for (version, key, action) in [
+        (2, "apply", Action::apply(candidate, [FieldName::Title])?),
+        (3, "sign", Action::Sign { version_no: 2 }),
+    ] {
+        let approval = ApprovalInput {
+            contract_id: id,
+            expected_version: version,
+            action,
+        };
+        let input =
+            prepare_and_preview(&app, &actor, &format!("prepare-{key}"), approval.clone()).await?;
+        let second = prepare_and_preview(&app, &actor, &format!("other-{key}"), approval).await?;
+        assert_ne!(input.preparation_id, second.preparation_id);
+        let confirmed = app.confirm(&actor, key, input, NOW).await?;
+        let frozen = store.state()?.events.clone();
+        assert_eq!(
+            app.confirm(&actor, key, second, NOW).await,
+            Err(Error::IdempotencyConflict)
+        );
+        assert_eq!(app.confirm(&actor, key, input, NOW).await?, confirmed);
+        assert_eq!(store.state()?.events, frozen);
+        replays.push((key, input, confirmed));
+    }
+
+    let events = store.state()?.events.clone();
+    for (key, input, original) in replays.into_iter().rev() {
+        assert_eq!(app.confirm(&actor, key, input, NOW).await?, original);
+    }
+    assert_eq!(store.state()?.events, events);
+    assert_eq!(store.state()?.versions.len(), 2);
+    assert_eq!(
+        app.detail(&actor, id).await?.current.status,
+        ContractStatus::Signed
+    );
+    assert!(events
+        .iter()
+        .all(|e| e.target.contract_id == id && e.target.tenant_id == actor.tenant_id));
+    check_inventory(&events)?;
+    Ok(())
+}
+
+fn check_inventory(events: &[Event]) -> Result<(), Error> {
+    let mut expected = [
+        (1, 1, "contract.created.v1"),
+        (1, 1, "contract.version_created.v1"),
+        (2, 1, "contract.document_revision_linked.v1"),
+        (3, 2, "contract.version_created.v1"),
+        (3, 2, "contract.fields_applied.v1"),
+        (4, 2, "contract.version_signed.v1"),
+    ];
+    let mut actual: Vec<_> = events
+        .iter()
+        .map(|e| {
+            assert!(!e.id.is_nil());
+            (e.aggregate_version, e.version_no, e.kind.event_type())
+        })
+        .collect();
+    actual.sort_unstable();
+    expected.sort_unstable();
+    assert_eq!(actual, expected);
+    let by_id = events.iter().map(|e| (e.id, e)).collect::<BTreeMap<_, _>>();
+    assert_eq!(by_id.len(), expected.len());
+
+    // A monotonic "last version" filter loses sibling events even when
+    // delivered in order. A missing sibling remains invisible in both
+    // version sets even after the final signature has arrived.
+    let all = events.iter().collect::<Vec<_>>();
+    let ordered_pairs = |rows: &[&Event]| {
+        let mut pairs = rows
+            .iter()
+            .map(|e| (e.aggregate_version, e.version_no))
+            .collect::<Vec<_>>();
+        pairs.sort_unstable();
+        pairs
+    };
+    // An extra delivery of the sibling preserves row count AND the
+    // multiset of version pairs while losing the application evidence.
+    let sibling = *all
+        .iter()
+        .find(|e| e.aggregate_version == 3 && matches!(e.kind, EventKind::VersionCreated { .. }))
+        .ok_or(Error::Unavailable)?;
+    let mut incomplete = all.clone();
+    let missing = incomplete
+        .iter_mut()
+        .find(|e| matches!(e.kind, EventKind::FieldsApplied { .. }))
+        .ok_or(Error::Unavailable)?;
+    let missing_id = missing.id;
+    *missing = sibling;
+
+    assert_eq!(ordered_pairs(&all), ordered_pairs(&incomplete));
+    assert_eq!(incomplete.len(), all.len());
+    let seen = incomplete.iter().map(|e| e.id).collect::<BTreeSet<_>>();
+    let ids = by_id.keys().copied().collect::<BTreeSet<_>>();
+    assert_eq!(
+        ids.difference(&seen).copied().collect::<Vec<_>>(),
+        [missing_id]
+    );
+
+    let mut arrivals = all;
+    let mut visited = 0;
+    check_arrivals(&mut arrivals, 0, &by_id, &mut visited);
+    assert_eq!(visited, 720);
+    Ok(())
+}
+
+fn check_arrivals<'a>(
+    arrivals: &mut [&'a Event],
+    start: usize,
+    expected: &BTreeMap<Uuid, &'a Event>,
+    visited: &mut usize,
+) {
+    if start == arrivals.len() {
+        let mut observed = BTreeMap::new();
+        for &event in arrivals.iter().chain(arrivals.iter().rev()) {
+            if let Some(previous) = observed.insert(event.id, event) {
+                assert_eq!(previous, event);
+            }
+        }
+        assert_eq!(&observed, expected);
+        *visited += 1;
+        return;
+    }
+    for position in start..arrivals.len() {
+        arrivals.swap(start, position);
+        check_arrivals(arrivals, start + 1, expected, visited);
+        arrivals.swap(start, position);
+    }
+}

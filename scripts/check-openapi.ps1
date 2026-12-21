@@ -44,6 +44,12 @@ foreach ($requiredPath in $requiredPaths) {
     }
 }
 
+$cancel = $document.paths.'/api/v1/processing-jobs/{jobId}/cancel'.post
+if ($cancel.parameters[0].'$ref' -ne '#/components/parameters/JobId' -or
+    $cancel.responses.'200'.'$ref' -ne '#/components/responses/ProcessingJob') {
+    throw "Processing cancellation must accept a JobId and return the current ProcessingJob"
+}
+
 $contractPaths = @{
     "/api/v1/contracts" = @("get", "post")
     "/api/v1/contracts/{contractId}" = @("get")

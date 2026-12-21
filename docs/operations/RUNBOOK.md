@@ -2,7 +2,7 @@
 
 > 文档类型：Operations Runbook
 > 状态：Draft（PLAN-0012 T4.5）
-> 最后更新：2026-12-09
+> 最后更新：2026-12-16
 > 适用范围：business-api、business-worker、ai-worker、governance-worker、agent-adapter、business-console、PostgreSQL、对象存储（S3/MinIO）
 
 ## 1. 部署拓扑与进程
@@ -56,9 +56,12 @@
 |---|---|---|
 | `/health/ready` 503 | DB 不可达或迁移缺失 | 检查数据库连接与 `migration status` |
 | 大量 401 | IdP/JWKS 不可达或密钥轮换 | 确认 issuer 可达；JWKS 缓存 10 分钟内自动恢复，轮换后观察 `kid` 命中 |
+| 合同事件积压，日志出现 `contract Outbox stream configuration unavailable or incompatible` | 读取流信息失败，或流设置不满足发布确认要求 | 使用部署方只读管理身份执行 `nats stream info BUSINESS_CONTRACT_V1 --json`，核对文件存储、唯一主题 `business.contract.events.v1`、去重窗口 ≥ 600 秒，且未禁用发布确认（`no_ack` 不得为 `true`）。检查 Worker 的 Stream Info 权限，不要授予管理权限。 |
 | 处理任务停滞 | worker 崩溃或 lease 未释放 | worker 停机即停 claim；lease 过期后由存活 worker 自动 reclaim，无需手工解锁 |
 | AI 提取持续失败（429/5xx） | provider 过载 | 失败自动按 retry 分类重试/死信；持续过载时切 `deterministic` 模式保流程 |
 | 修复执行卡住 | 审批门控或 lease 竞争 | 修复必须经 dry-run → approve → execute；检查 governance-worker 日志与 repair ledger 状态 |
+
+合同发布预检失败时，Worker 本轮不领取事件，不消耗新的投递次数。由部署方恢复已验证的流配置后，观察同一 `event_id` 的待投事件收到持久化确认、积压回落。已耗尽重试的事件不会自动恢复，须先核对投递记录，不能直接换 ID 重发。无法恢复时按 [ADR-0031](../adr/ADR-0031-contract-outbox-jetstream.md) 关闭发布并保留原事件。
 
 日志与追踪：`observability.log_format = json`（生产强制，配置校验 fail-closed）输出单行 JSON；请求 ID 由 API 中间件贯穿并作为 `correlation_id` 进入 ProcessingJob/AI Task/审计/worker 日志；可选 `otlp_endpoint` 导出 trace。指标：`business-api` 在公共端口 `GET /metrics`（无认证，供 Prometheus scrape），含 `http_requests_total{method,status}`、`http_request_duration_seconds{method}`、`auth_failures_total{reason}`；`business-worker`/`ai-worker` 在 `observability.metrics_addr`（生产必填）暴露内部 `GET /metrics`：排队等待、吞吐（bounded outcome）、lease 丢失/回收、重试 disposition、AI 时延、429/5xx。抓取配置与最小 dashboard：`deploy/observability/`。
 

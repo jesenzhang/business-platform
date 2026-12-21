@@ -389,6 +389,8 @@ async fn process_task(
             config.max_content_bytes,
         )
         .await?;
+        // Source I/O can outlast a lease; honor an already observed stop before extraction.
+        heartbeat.ensure_alive()?;
         let candidate = extractor
             .extract(ExtractionRequest {
                 tenant_id: task.tenant_id,
@@ -568,6 +570,9 @@ mod tests {
     /// without touching the lease-loss counter. Every attempt must contribute
     /// exactly one final outcome.
     mod completion_outcome {
+        mod accepted_receipt_recovery;
+        mod pre_dispatch_cancel;
+
         use std::collections::BTreeMap;
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};

@@ -126,7 +126,11 @@ for (const state of dashboardStates) {
       await applyConsoleTheme(page, theme)
       await mockConsoleApi(page, state.options)
       await page.goto('/')
-      await expect(page.getByText(state.readyText, { exact: false })).toBeVisible()
+      // The live region also announces the empty state. Capture the visible heading.
+      const ready = state.name === 'dashboard-empty'
+        ? page.getByRole('heading', { name: state.readyText, exact: true })
+        : page.getByText(state.readyText, { exact: true })
+      await expect(ready).toBeVisible()
       await page.waitForLoadState('networkidle')
       await page.evaluate(() => document.fonts.ready)
 

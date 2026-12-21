@@ -119,12 +119,16 @@ async fn pause_for_test(config: &ContractOutboxConfig, phase: ContractOutboxTest
 
 async fn validate_stream(context: &jetstream::Context) -> anyhow::Result<()> {
     let stream = context.get_stream(STREAM).await?;
-    let config = &stream.cached_info().config;
+    validate_stream_config(&stream.cached_info().config)
+}
+
+fn validate_stream_config(config: &jetstream::stream::Config) -> anyhow::Result<()> {
     anyhow::ensure!(
         config.storage == jetstream::stream::StorageType::File
+            && !config.no_ack
             && config.duplicate_window >= DEDUP_WINDOW
             && config.subjects == [SUBJECT],
-        "contract event stream must be durable and scoped to the configured subject"
+        "contract event stream must be durable, acknowledge publishes and match the configured subject"
     );
     Ok(())
 }
@@ -140,4 +144,50 @@ async fn publish(context: &jetstream::Context, record: &OutboxRecord) -> anyhow:
         .await?;
     anyhow::ensure!(ack.stream == STREAM, "unexpected contract event stream");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jetstream::stream::{Config, StorageType};
+
+    fn contract_stream() -> Config {
+        Config {
+            name: STREAM.to_owned(),
+            storage: StorageType::File,
+            subjects: vec![SUBJECT.to_owned()],
+            duplicate_window: Duration::from_secs(600),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn preflight_requires_publish_acknowledgements() {
+        let mut config = contract_stream();
+        assert!(validate_stream_config(&config).is_ok());
+        config.no_ack = true;
+        assert!(validate_stream_config(&config).is_err());
+        config.no_ack = false;
+        assert!(validate_stream_config(&config).is_ok());
+    }
+
+    #[test]
+    fn enabling_acks_does_not_relax_the_other_stream_requirements() {
+        for config in [
+            Config {
+                storage: StorageType::Memory,
+                ..contract_stream()
+            },
+            Config {
+                subjects: vec![SUBJECT.to_owned(), "unrelated.v1".to_owned()],
+                ..contract_stream()
+            },
+            Config {
+                duplicate_window: Duration::from_secs(599),
+                ..contract_stream()
+            },
+        ] {
+            assert!(validate_stream_config(&config).is_err());
+        }
+    }
 }

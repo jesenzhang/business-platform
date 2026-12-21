@@ -142,11 +142,15 @@ pub fn token(subject: &str, tenant: Uuid, extra: Option<Value>) -> String {
 pub struct TestApp {
     pub router: axum::Router,
     pub tenant: Uuid,
-    _jwks: JwksServer,
+    jwks_server: JwksServer,
     temp: TempDir,
 }
 
 impl TestApp {
+    pub fn postgres_test_endpoints(&self) -> (&str, &std::path::Path) {
+        (&self.jwks_server.jwks_url, self.temp.path())
+    }
+
     pub fn sqlite_worker_paths(&self) -> (String, std::path::PathBuf) {
         let path = self.temp.path().join("api.db");
         let database = format!("sqlite://{}", path.to_string_lossy().replace('\\', "/"));
@@ -263,7 +267,7 @@ pub async fn sqlite_app(bootstrap_admin_subject: Option<&str>) -> TestApp {
     TestApp {
         router,
         tenant,
-        _jwks: jwks,
+        jwks_server: jwks,
         temp,
     }
 }
@@ -293,6 +297,39 @@ pub fn minio_setting(name: &str, fallback: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| fallback.to_owned())
 }
 
+fn postgres_test_config(url: &str) -> BusinessApiConfig {
+    base_config(
+        RuntimeEnvironment::Development,
+        DatabaseConfig {
+            backend: DatabaseBackend::Postgres,
+            url: SecretUrl::parse(url).expect("postgres url"),
+            max_connections: 10,
+            min_connections: 0,
+            acquire_timeout_secs: 10,
+        },
+    )
+}
+
+/// A second independently composed API service, with its own pools and the fixture's
+/// authentication and storage endpoints. Bootstrap is performed only by the first.
+pub async fn postgres_peer(primary: &TestApp) -> axum::Router {
+    let url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
+    let mut config = postgres_test_config(&url);
+    config.auth.jwks_url = Some(primary.jwks_server.jwks_url.clone());
+    config.storage = StorageConfig {
+        backend: StorageBackend::Local,
+        local_path: primary
+            .temp
+            .path()
+            .to_string_lossy()
+            .replace(std::path::MAIN_SEPARATOR, "/"),
+        ..StorageConfig::default()
+    };
+    build_app(&config)
+        .await
+        .expect("independent PostgreSQL composition")
+}
+
 async fn postgres_with_storage(
     bootstrap_admin_subject: Option<&str>,
     storage_config: Option<StorageConfig>,
@@ -301,16 +338,7 @@ async fn postgres_with_storage(
     let storage = TempDir::new("pg-storage");
     let jwks = JwksServer::spawn().await;
     let tenant = Uuid::now_v7();
-    let mut config = base_config(
-        RuntimeEnvironment::Development,
-        DatabaseConfig {
-            backend: DatabaseBackend::Postgres,
-            url: SecretUrl::parse(&url).expect("postgres url"),
-            max_connections: 10,
-            min_connections: 0,
-            acquire_timeout_secs: 10,
-        },
-    );
+    let mut config = postgres_test_config(&url);
     config.storage = storage_config.unwrap_or_else(|| StorageConfig {
         backend: StorageBackend::Local,
         local_path: storage.path().to_string_lossy().replace('\\', "/"),
@@ -324,7 +352,7 @@ async fn postgres_with_storage(
     TestApp {
         router,
         tenant,
-        _jwks: jwks,
+        jwks_server: jwks,
         temp: storage,
     }
 }

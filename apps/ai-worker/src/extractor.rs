@@ -29,8 +29,8 @@ use document_processing::{
     ExtractionRequest, FieldExtractionProfile,
 };
 use jarvis_model_provider::{
-    Api, CompletionRequest, Message, ModelProvider, ModelSpec, ProviderConfig, ProviderError,
-    ProviderErrorKind, ProviderFactory, ProviderId,
+    Api, Completion, CompletionRequest, Message, ModelProvider, ModelSpec, ProviderConfig,
+    ProviderError, ProviderErrorKind, ProviderFactory, ProviderId, StopReason,
 };
 
 use crate::config::AiProviderConfig;
@@ -143,7 +143,7 @@ impl DocumentFieldExtractor for ModelBackedExtractor {
             }
         }
         let completion = completion.map_err(|error| map_provider_error(&error))?;
-        let output = completion.message.text_value();
+        let output = extraction_text(&completion)?;
         let (payload, evidence, prompt_version) = match request.profile {
             FieldExtractionProfile::ContractFieldsV1 => {
                 let (payload, evidence) = verify_contract_suggestions(&request, &output)?;
@@ -171,6 +171,22 @@ impl DocumentFieldExtractor for ModelBackedExtractor {
             tracing::debug!(failure_code = %error.code(), "model-backed candidate rejected");
         })
     }
+}
+
+/// A parseable object may still be a truncated or filtered partial result.
+/// Extraction is one-shot and never offers tools. Do not salvage or continue it.
+fn extraction_text(completion: &Completion) -> Result<String, ExtractionError> {
+    if completion.stop_reason != StopReason::Stop
+        || !matches!(
+            completion.metadata.stop_reason,
+            None | Some(StopReason::Stop)
+        )
+        || completion.metadata.tool_call_count != 0
+        || !completion.message.tool_calls().is_empty()
+    {
+        return Err(ExtractionError::AiInvalidResponse);
+    }
+    Ok(completion.message.text_value())
 }
 
 /// Compose the provider-neutral instruction message set for one document.
@@ -302,6 +318,10 @@ fn parse_payload(
 }
 
 #[cfg(test)]
+#[path = "extractor/wire_recovery.rs"]
+mod wire_recovery;
+
+#[cfg(test)]
 mod tests {
     use super::{map_provider_error, ModelBackedExtractor};
     use crate::config::{AiProviderConfig, AiProviderMode};
@@ -345,6 +365,36 @@ mod tests {
             Ok(provider) => provider,
             Err(error) => unreachable!("mock provider must build: {error}"),
         }
+    }
+
+    #[test]
+    fn extraction_text_rejects_conflicting_metadata_even_on_normal_stop() {
+        let mut completion = provider_completion("{}");
+        assert_eq!(super::extraction_text(&completion).as_deref(), Ok("{}"));
+        completion.metadata.stop_reason = Some(StopReason::Length);
+        assert_eq!(
+            super::extraction_text(&completion),
+            Err(ExtractionError::AiInvalidResponse)
+        );
+        completion.metadata.stop_reason = Some(StopReason::Stop);
+        completion.metadata.tool_call_count = 1;
+        assert_eq!(
+            super::extraction_text(&completion),
+            Err(ExtractionError::AiInvalidResponse)
+        );
+    }
+
+    #[tokio::test]
+    async fn generic_extraction_also_rejects_truncated_json() -> anyhow::Result<()> {
+        let mut completion = provider_completion(r#"{"document_type":"report","title":"Fixture"}"#);
+        completion.stop_reason = StopReason::Length;
+        let provider = MockProvider::new(completion)?;
+        let extractor = ModelBackedExtractor::new(Arc::new(provider), "test-model".into());
+        assert!(matches!(
+            extractor.extract(request("Fixture")).await,
+            Err(ExtractionError::AiInvalidResponse)
+        ));
+        Ok(())
     }
 
     fn scripted_provider(events: Vec<Result<StreamEvent, ProviderError>>) -> ScriptedProvider {

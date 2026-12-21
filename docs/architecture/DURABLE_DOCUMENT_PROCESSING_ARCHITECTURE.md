@@ -143,6 +143,30 @@ tasks; a lost fence fails closed. Business workers dispatch exactly one
 and SQLite migration 002 add tenant/state/lease constraints, AI attempt
 uniqueness, and processing audit records without changing published history.
 
+### Cancellation, settlement and recovery
+
+`POST /api/v1/processing-jobs/{jobId}/cancel` returns the current job. A
+successful request records the intent once. Queued, waiting-for-review and
+waiting-for-AI jobs can enter Cancelled immediately. The waiting AI task loses
+its lease in that same transaction. A Running job may still be Running in the
+response. Its next fenced completion, failure, release or expired-lease
+recovery acknowledges the intent. Only the transition to Cancelled appends
+`document.processing.cancelled.v1` and its terminal audit fact. Subsequent
+requests do not change a terminal job or duplicate either fact.
+
+Both compatibility and execution ports use the same cancellation transaction.
+PostgreSQL settlement locks the job before the AI task. Reclamation skips a busy
+parent job, including on the final attempt. The AI worker rechecks its lease
+after reading the artifact and before calling the provider. A request already
+accepted by an external provider may still have a side effect after local
+cancellation. The platform makes no claim of external exactly-once execution.
+
+An incomplete or tool-bearing provider response cannot become a candidate.
+Preview and execution of `reconcile_ai_completion.v1` both require a persisted
+successful extraction and its local candidate for the same tenant, job and
+content revision. A remote acknowledgement alone cannot authorize advancement.
+The execution path rechecks the evidence after preview.
+
 ## 10. Provider retry semantics and correlation (v0.1, PLAN-0012)
 
 Retry classification for AI-provider failures is fixed and tested end to end

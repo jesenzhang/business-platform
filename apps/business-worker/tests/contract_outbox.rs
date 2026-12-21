@@ -177,12 +177,10 @@ async fn outbox_state(pool: &PgPool, id: Uuid) -> TestResult<(String, i64)> {
     )
 }
 
-async fn consume_once(
+async fn next_delivery(
     consumer: &jetstream::consumer::Consumer<pull::Config>,
-    pool: &PgPool,
-    id: Uuid,
     expected: &Value,
-) -> TestResult {
+) -> Result<jetstream::Message, Box<dyn Error + Send + Sync>> {
     let mut messages = consumer
         .fetch()
         .max_messages(1)
@@ -194,13 +192,31 @@ async fn consume_once(
         &serde_json::from_slice::<Value>(&message.payload)?,
         expected
     );
+    Ok(message)
+}
+
+async fn consume_once(
+    consumer: &jetstream::consumer::Consumer<pull::Config>,
+    pool: &PgPool,
+    id: Uuid,
+    expected: &Value,
+) -> TestResult {
+    let message = next_delivery(consumer, expected).await?;
+    let sequence = message.info()?.stream_sequence;
     let mut tx = pool.begin().await?;
     assert!(InboxIdempotency::record_if_new(&mut tx, CONSUMER, id).await?);
     tx.commit().await?;
+
+    // The local commit succeeded, but the broker must deliver the same event again.
+    message.ack_with(jetstream::AckKind::Nak(None)).await?;
+    let redelivered = next_delivery(consumer, expected).await?;
+    let info = redelivered.info()?;
+    assert_eq!(info.stream_sequence, sequence);
+    assert!(info.delivered >= 2);
     let mut replay = pool.begin().await?;
     assert!(!InboxIdempotency::record_if_new(&mut replay, CONSUMER, id).await?);
     replay.commit().await?;
-    message.ack().await?;
+    redelivered.double_ack().await?;
     Ok(())
 }
 

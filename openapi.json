@@ -69,6 +69,20 @@
     "/api/v1/processing-jobs/{jobId}": {
       "get": { "summary": "Get a processing job", "parameters": [{ "$ref": "#/components/parameters/JobId" }], "responses": { "200": { "$ref": "#/components/responses/ProcessingJob" }, "404": { "$ref": "#/components/responses/Error" } } }
     },
+    "/api/v1/processing-jobs/{jobId}/cancel": {
+      "post": {
+        "summary": "Request cancellation of a processing job",
+        "description": "Returns the current job. A running job can remain running until its next fenced transition or lease recovery. Repeating the request preserves terminal state and does not emit a second cancellation.",
+        "parameters": [{ "$ref": "#/components/parameters/JobId" }],
+        "responses": {
+          "200": { "$ref": "#/components/responses/ProcessingJob" },
+          "401": { "$ref": "#/components/responses/Error" },
+          "403": { "$ref": "#/components/responses/Error" },
+          "404": { "$ref": "#/components/responses/Error" },
+          "409": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
     "/api/v1/processing-jobs/{jobId}/candidate": {
       "get": { "summary": "Get a bounded extraction candidate", "parameters": [{ "$ref": "#/components/parameters/JobId" }], "responses": { "200": { "$ref": "#/components/responses/Candidate" }, "404": { "$ref": "#/components/responses/Error" } } }
     },

@@ -18,7 +18,7 @@ import {
   readContractSource, reviewContractCandidate, uploadContractSource,
   type Action, type ActionPreview, type ContractDetail, type Field, type Source,
 } from './contract-api'
-import { fieldLabels, formatField, useCommandKey } from './contract-ui'
+import { applicationForVersion, fieldLabels, formatField, useCommandKey } from './contract-ui'
 import type { Candidate, ProcessingJob, ReviewDecision } from './contracts'
 
 export function SourcePreview({ contractId, source }: { contractId: string; source: Source }) {
@@ -165,7 +165,12 @@ function CandidatePanel({ record, job, source, refreshJobs }: {
     retry: false,
   })
   if (query.isPending) return <Loading />
-  if (query.isError) return <ErrorState error={query.error} />
+  if (query.isError) return <VStack gap={2}>
+    <Banner status="error" title="Couldn’t load the candidate." description={query.error.message} />
+    <Text type="supporting">Reloading reads the existing candidate without running extraction again.</Text>
+    <Button label="Reload candidate" variant="secondary" isLoading={query.isFetching}
+      isDisabled={query.isFetching} onClick={() => { void query.refetch() }} />
+  </VStack>
   if (query.data.content_revision !== source.content_revision) return <Text>The candidate belongs to a different document revision.</Text>
   return <CandidateReview key={`${query.data.candidate_id}:${query.data.version}`} contract={record}
     candidate={query.data} job={job} source={source} refreshJobs={refreshJobs} />
@@ -187,10 +192,20 @@ function CandidateReview({ contract, candidate, job, source, refreshJobs }: {
   const available = (Object.keys(fieldLabels) as Field[]).flatMap((field) => {
     const lines = evidenceFor(candidate, field, source)
     const raw = field === 'title' ? candidate.payload.title : fields?.[field]
-    return lines && raw != null ? [{ field, lines, value: formatField(raw) }] : []
+    const current = contract.fields[field]
+    // Both APIs return canonical dates and decimal strings. Compare values, never formatted placeholders.
+    const matches = field === 'amount'
+      ? !!contract.fields.amount && object(raw)?.currency === contract.fields.amount.currency
+        && object(raw)?.value === contract.fields.amount.value
+      : raw === current
+    return lines && raw != null ? [{ field, lines, value: formatField(raw), matches }] : []
   })
-  const appliedToCurrentVersion = applied || contract.candidate?.candidate_id === candidate.candidate_id
-  const canPrepare = !appliedToCurrentVersion && job.contract_run?.review_decision === 'accepted' && job.contract_run.apply_eligible
+  const unchanged = selected.length > 0 && selected.every((field) =>
+    available.some((entry) => entry.field === field && entry.matches))
+  const application = applicationForVersion(contract)
+  const appliedToCurrentVersion = application?.candidate_id === candidate.candidate_id
+    && application.candidate_version === candidate.version && contract.source?.revision_id === source.revision_id
+  const canPrepare = !applied && !appliedToCurrentVersion && job.contract_run?.review_decision === 'accepted' && job.contract_run.apply_eligible
   const canReview = job.status === 'waiting_for_review' && !review.data && job.contract_run?.review_decision === null
   return <VStack gap={3}>
     <Text type="supporting">Candidate version {candidate.version} · document revision {source.content_revision}</Text>
@@ -207,8 +222,13 @@ function CandidateReview({ contract, candidate, job, source, refreshJobs }: {
       <Button label="Accept candidate" variant="primary" isDisabled={review.isPending} onClick={() => review.mutate('accepted')} />
     </HStack>}
     {review.error && <ErrorState error={review.error} />}
-    {appliedToCurrentVersion && <Banner status="success" title="Candidate applied" />}
-    {canPrepare && <ApprovalAction action="apply" record={contract} disabled={!selected.length}
+    {appliedToCurrentVersion && <Banner status="success" title="Candidate applied" description={`Version ${contract.version_no}: ${application.labels}`} />}
+    {canPrepare && unchanged && <Text type="supporting" role="status">
+      Selected values already match the official fields. No application is needed.
+      {contract.source?.revision_id !== source.revision_id &&
+        ' To record the linked source, review it first, then use Edit draft to save a new draft version.'}
+    </Text>}
+    {canPrepare && <ApprovalAction action="apply" record={contract} disabled={!selected.length || unchanged}
       prepare={(commandKey) => prepareApply(contract.contract_id, {
         job_id: job.job_id, candidate_id: candidate.candidate_id, candidate_version: candidate.version,
         selected_fields: [...selected].sort(),
@@ -284,8 +304,15 @@ function ApprovalDialog({ action, contractId, preparationId, onClose, onConfirme
     refetchOnReconnect: false,
   })
   const confirm = useMutation({
-    mutationFn: ({ expected_version, preview_digest, confirmation_nonce }: ActionPreview) =>
-      confirmAction(contractId, action, preparationId, { expected_version, preview_digest, confirmation_nonce }, confirmationKey),
+    mutationFn: async ({ version_no, expected_version, preview_digest, confirmation_nonce }: ActionPreview) => {
+      const receipt = await confirmAction(contractId, action, preparationId,
+        { expected_version, preview_digest, confirmation_nonce }, confirmationKey)
+      // A successful HTTP status can still arrive with a lost or incomplete response body.
+      if (receipt?.contract_id !== contractId || receipt.aggregate_version !== expected_version + 1
+        || receipt.version_no !== (action === 'apply' ? version_no + 1 : version_no)) {
+        throw new Error('Unverified confirmation response')
+      }
+    },
     onError,
     onSuccess: () => {
       onConfirmed?.()
@@ -295,9 +322,19 @@ function ApprovalDialog({ action, contractId, preparationId, onClose, onConfirme
     },
   })
   const data = preview.data
+  const unknown = confirm.isError && (!(confirm.error instanceof ApiError) || confirm.error.status >= 500
+    || confirm.error.status === 408)
+  function closeDialog() {
+    onClose()
+    if (unknown) {
+      // These GETs show the authorized state, not a receipt for this particular command.
+      void cache.invalidateQueries({ queryKey: ['contract', contractId, 'detail'] })
+      void cache.invalidateQueries({ queryKey: ['contract', contractId, 'versions'] })
+    }
+  }
   const title = action === 'apply' ? 'Confirm field changes' : 'Confirm signature record'
   return <Dialog isOpen purpose="form" width="34rem"
-    onOpenChange={(open) => { if (!open && !confirm.isPending) onClose() }}>
+    onOpenChange={(open) => { if (!open && !confirm.isPending) closeDialog() }}>
     <DialogHeader title={title} />
     <VStack gap={4}>
       {preview.isPending && <Loading />}
@@ -311,12 +348,18 @@ function ApprovalDialog({ action, contractId, preparationId, onClose, onConfirme
           </li>)}
         </ul> : <Text>Record a completed signing for this version. The signed version and its source will become read-only.</Text>}
       </>}
-      {confirm.error && <ErrorState error={confirm.error} />}
-      <HStack gap={2} wrap="wrap">
-        <Button label="Cancel" variant="secondary" isDisabled={confirm.isPending} onClick={onClose} />
-        <Button label={action === 'apply' ? 'Confirm and apply' : 'Record signature'} variant="primary"
-          isDisabled={!data || preview.isError || confirm.isPending} isLoading={confirm.isPending} onClick={() => { if (data) confirm.mutate(data) }} />
-      </HStack>
+      {unknown ? <>
+        <Banner role="alert" status="warning" title="Confirmation outcome unknown"
+          description="Check the official fields and version history before trying again. Checking does not resubmit your request." />
+        <Button label="Check official record" variant="primary" onClick={closeDialog} />
+      </> : <>
+        {confirm.error && <ErrorState error={confirm.error} />}
+        <HStack gap={2} wrap="wrap">
+          <Button label="Cancel" variant="secondary" isDisabled={confirm.isPending} onClick={onClose} />
+          <Button label={action === 'apply' ? 'Confirm and apply' : 'Record signature'} variant="primary"
+            isDisabled={!data || preview.isError || confirm.isPending} isLoading={confirm.isPending} onClick={() => { if (data) confirm.mutate(data) }} />
+        </HStack>
+      </>}
     </VStack>
   </Dialog>
 }

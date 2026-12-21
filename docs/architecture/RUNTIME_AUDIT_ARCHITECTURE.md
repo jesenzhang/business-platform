@@ -20,6 +20,23 @@ order.
 `AuditResult` is Succeeded, Failed, Denied, or Cancelled. Failed/Denied events
 must carry a stable failure code; successful events must not carry one.
 
+### Attribution in document processing
+
+An authenticated command supplies the acting user. Human review records the
+reviewer for acceptance, editing and rejection, including when a different user
+created the job. The creator is never a fallback for a missing actor. A fenced
+worker transition uses a tenant-scoped UUID derived from the verified lease
+owner. Worker names and lease tokens stay out of the audit payload. Automatic
+recovery, a deferred cancellation acknowledgement and compatibility requests
+without an authenticated user use the stable system actor.
+
+The initial cancellation request has result `Succeeded`. The terminal
+`processing_cancelled` event has result `Cancelled` and is attributed to the
+user for an immediate user cancellation or to the system for a deferred one.
+Both events participate in the existing tenant chain. Historical bytes, hashes,
+event versions and public audit fields are preserved. The legacy processing
+audit table stores a user identifier only for human actions.
+
 ## Boundaries
 
 The domain has no SQLx, Axum, database, storage, provider, or business-adapter

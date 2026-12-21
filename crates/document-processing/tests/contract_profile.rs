@@ -195,3 +195,134 @@ fn duplicates_malformed_values_and_trailing_data_cannot_supply_evidence(
         .is_empty());
     Ok(())
 }
+
+#[test]
+fn positional_amount_in_source_cannot_be_used_as_evidence() -> Result<(), ExtractionError> {
+    let source = request(
+        "application/json",
+        r#"{"title":"Fixture","amount":["125.00","USD"]}"#,
+    );
+    let output = r#"{"fields":[
+      {"field":"amount","value":{"value":"125","currency":"USD"},"line_start":1,"line_end":1},
+      {"field":"title","value":"Fixture","line_start":1,"line_end":1}
+    ]}"#;
+    for (payload, evidence) in [
+        deterministic_contract_fields(&source)?,
+        verify_contract_suggestions(&source, output)?,
+    ] {
+        assert_eq!(payload.title.as_deref(), Some("Fixture"));
+        assert!(!payload.fields.contains_key("amount"));
+        assert_eq!(bounds(&evidence), [("title", 1, 1)]);
+    }
+    Ok(())
+}
+
+#[test]
+fn positional_provider_amount_cannot_be_used_as_evidence() -> Result<(), ExtractionError> {
+    let source = request("text/plain", "Title: Fixture\nAmount: USD 125.00");
+    let output = r#"{"fields":[
+      {"field":"amount","value":["125","USD"],"line_start":2,"line_end":2},
+      {"field":"title","value":"Fixture","line_start":1,"line_end":1}
+    ]}"#;
+    let (payload, evidence) = verify_contract_suggestions(&source, output)?;
+    assert_eq!(payload.title.as_deref(), Some("Fixture"));
+    assert!(!payload.fields.contains_key("amount"));
+    assert_eq!(bounds(&evidence), [("title", 1, 1)]);
+    Ok(())
+}
+
+#[test]
+fn provider_rejects_non_object_envelopes_and_non_string_field_names() {
+    let source = request("text/plain", "Title: Fixture");
+    for output in [
+        r#"[[{"field":"title","value":"Fixture","line_start":1,"line_end":1}]]"#,
+        r#"{"fields":[["title","Fixture",1,1]]}"#,
+        r#"{"fields":[{"field":{"title":null},"value":"Fixture","line_start":1,"line_end":1}]}"#,
+    ] {
+        assert!(matches!(
+            verify_contract_suggestions(&source, output),
+            Err(ExtractionError::AiInvalidResponse)
+        ));
+    }
+}
+
+#[test]
+fn leading_utf8_bom_must_not_hide_conflicting_amounts() -> Result<(), ExtractionError> {
+    let proposal = r#"{"fields":[{"field":"amount","value":{"value":"90.00","currency":"CNY"},"line_start":3,"line_end":3}]}"#;
+    for (mime, text) in [
+        (
+            "text/plain",
+            "\u{feff}Amount: CNY 900\r\nTitle: Pilot\r\nAmount: CNY 90",
+        ),
+        (
+            "text/markdown",
+            "\u{feff}- Amount: CNY 900\r\n# Pilot\r\n- Amount: CNY 90",
+        ),
+    ] {
+        let source = request(mime, text);
+        let (payload, evidence) = deterministic_contract_fields(&source)?;
+        assert_eq!(payload.title.as_deref(), Some("Pilot"));
+        assert!(!payload.fields.contains_key("amount"), "{mime}");
+        assert_eq!(bounds(&evidence), [("title", 2, 2)]);
+        let (payload, evidence) = verify_contract_suggestions(&source, proposal)?;
+        assert!(!payload.fields.contains_key("amount"));
+        assert!(evidence.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn leading_utf8_bom_preserves_source_coordinates_and_text() -> Result<(), ExtractionError> {
+    let text = "\u{feff}Title:\r\nAlpha\u{feff}Beta\r\nAmount: CNY 90";
+    let artifact =
+        document_processing::extract_text_artifact("text/plain", 7, text.as_bytes(), 512)?;
+    let mut source = request("text/plain", text);
+    source.text = artifact.text;
+    source.character_count = artifact.character_count;
+    source.line_count = artifact.line_count;
+    let proposal = r#"{"fields":[{"field":"title","value":"Alpha\ufeffBeta","line_start":1,"line_end":2},{"field":"amount","value":{"value":"90","currency":"CNY"},"line_start":3,"line_end":3}]}"#;
+    let extracted = deterministic_contract_fields(&source)?;
+    assert_eq!(extracted.0.title.as_deref(), Some("Alpha\u{feff}Beta"));
+    assert_eq!(bounds(&extracted.1), [("amount", 3, 3), ("title", 1, 2)]);
+    assert_eq!(verify_contract_suggestions(&source, proposal)?, extracted);
+    assert_eq!(source.text, text);
+    assert_eq!(
+        artifact.content_hash,
+        hex::encode(Sha256::digest(text.as_bytes()))
+    );
+    Ok(())
+}
+
+#[test]
+fn misplaced_utf8_bom_in_a_label_is_not_a_way_to_choose_an_amount() -> Result<(), ExtractionError> {
+    let proposal = r#"{"fields":[{"field":"amount","value":{"value":"90.00","currency":"CNY"},"line_start":3,"line_end":3}]}"#;
+    for (mime, hidden) in [
+        ("text/plain", "\u{feff}\u{feff}Amount: CNY 900"),
+        ("text/plain", " \u{feff}Amount: CNY 900"),
+        ("text/plain", "Am\u{feff}ount: CNY 900"),
+        ("text/markdown", "- \u{feff}Amount: CNY 900"),
+        ("text/markdown", " \u{feff}- Amount: CNY 900"),
+    ] {
+        let source = request(mime, &format!("{hidden}\nTitle: Pilot\nAmount: CNY 90"));
+        let (payload, evidence) = deterministic_contract_fields(&source)?;
+        assert!(!payload.fields.contains_key("amount"));
+        assert_eq!(bounds(&evidence), [("title", 2, 2)]);
+        assert!(verify_contract_suggestions(&source, proposal)?.1.is_empty());
+        // Detection is not repair: never admit a malformed label by itself.
+        let single = request(mime, hidden);
+        assert!(deterministic_contract_fields(&single)?.1.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn an_obscured_field_cannot_become_a_title_continuation() -> Result<(), ExtractionError> {
+    let source = request(
+        "text/plain",
+        "Title:\n\u{feff}Amount: CNY 900\nAmount: CNY 90",
+    );
+    let (payload, evidence) = deterministic_contract_fields(&source)?;
+    assert!(payload.title.is_none());
+    assert!(evidence.is_empty());
+    Ok(())
+}

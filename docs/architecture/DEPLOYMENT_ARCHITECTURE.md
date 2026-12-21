@@ -137,6 +137,12 @@ R2 Module
 
 ### Local Development
 
+本地开发使用 [dev-infra.ps1](../../scripts/dev-infra.ps1) 管理独立 Compose 项目。基础服务由
+[dev/compose.yml](../../deploy/dev/compose.yml) 定义，[开发栈](../../deploy/docker-compose.yml)
+复用服务并运行迁移和开发 API。仅开放回环端口。启动检查 API 的 readiness、数据库迁移状态、私有桶与
+JetStream 的 [监控端点](https://docs.nats.io/running-a-nats-service/nats_admin/monitoring)。
+Down 保留卷，Reset 需要显式确认且只用于一次性开发数据。完整操作见[本地开发环境](../../README.md#本地开发环境)。
+
 - Docker Compose；
 - 本地 PostgreSQL、S3 兼容存储和消息系统；
 - 开发专用凭证；

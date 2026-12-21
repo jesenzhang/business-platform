@@ -402,7 +402,7 @@ impl BusinessApiConfig {
             if self.server.cors_origins.iter().any(|origin| origin == "*") {
                 messages.push("server.cors_origins must not contain * in production".to_string());
             }
-        } else if self.auth.issuer_url.trim().is_empty() {
+        } else if !self.auth.dev_auth_enabled && self.auth.issuer_url.trim().is_empty() {
             // Without dev auth the only authentication path is OIDC; a missing
             // issuer would leave the API unreachable-by-design (fail closed).
             messages
@@ -531,6 +531,24 @@ mod tests {
     }
 
     #[test]
+    fn development_without_an_issuer_requires_complete_dev_auth() {
+        let mut config = valid_config();
+        config.auth.issuer_url.clear();
+        assert!(config.validate().is_err());
+
+        config.auth.dev_auth_enabled = true;
+        config.auth.dev_secret = Some(Secret::new("development-token".to_string()));
+        config.auth.dev_tenant_id = Some(uuid::Uuid::now_v7());
+        config.auth.dev_user_id = Some(uuid::Uuid::now_v7());
+        assert!(config.validate().is_err());
+        config.auth.dev_subject = Some("demo-user".to_string());
+        assert!(config.validate().is_ok());
+
+        config.auth.dev_auth_enabled = false;
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
     fn development_allows_wildcard_cors_default() {
         // `config/default.toml` ships the wildcard CORS default and the
         // multi-process E2E harness boots with `ENV=development`; only
@@ -616,6 +634,19 @@ mod tests {
                 .to_string()
                 .contains("auth.audience must be configured in production"));
         }
+    }
+
+    #[test]
+    fn production_requires_an_issuer_even_with_development_auth_enabled() {
+        let mut config = production_config();
+        config.auth.dev_auth_enabled = true;
+        config.auth.issuer_url.clear();
+        let Err(error) = config.validate() else {
+            unreachable!();
+        };
+        let message = error.to_string();
+        assert!(message.contains("auth.dev_auth_enabled must be false in production"));
+        assert!(message.contains("auth.issuer_url must not be empty in production"));
     }
 
     #[test]

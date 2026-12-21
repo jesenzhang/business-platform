@@ -1,0 +1,12 @@
+# Local evidence, archived checkouts and credentials stay outside every build.
+.git
+.local
+.scratch
+**/.env
+**/.env.*
+**/*.log
+**/target
+**/node_modules
+**/dist
+**/test-results
+**/playwright-report

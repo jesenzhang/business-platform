@@ -1,5 +1,7 @@
 # PLAN-0014 成果迁移与分支处置矩阵
 
+> 2026-12-21 补充见[主干收尾与验收记录](2026-12-21-MAINLINE-CLOSURE.md)。A1、A2 和 A4 日志修复已有主干替代提交，A3 及相关双库回归按当前架构重新集成。历史 Wave 发布试点与清理脚本保留作复核材料。下文继续记录 12 月 4 日的状态，独立模块 R2 仍待验收。
+
 > 状态：Active / Review-first；治理基线，2026-12-04
 > 主干：`15a2917dddf46fbd309603ef57b1309b0e86923d`；[主干 CI 44706479222](https://github.com/jesenzhang/business-platform/actions/runs/44706479222) 10/10 成功。
 > 范围：保留历史审阅和测试证据，逐项迁移安全性与正确性修复。Identity / Organization / Policy 的现有 R1 基础可复用；新模块 R2 准入仍为 BLOCKED。PLAN-0017 可独立推进。若当前主干复现会影响合同闭环的 C0/C1，按具体缺陷安排对应门禁。

@@ -811,6 +811,22 @@ async fn verify_bindings(cx: &Contract, ports: &PolicyContractPorts) -> Result<(
         !filtered.is_empty() && filtered.iter().all(|binding| binding.user_id() == user),
         "binding filter narrows to the requested user",
     )?;
+    let unfiltered = ports
+        .query
+        .list_bindings(cx.tenant_a, None)
+        .await
+        .map_err(|error| format!("tenant bindings: {error}"))?;
+    check(
+        unfiltered
+            .iter()
+            .all(|binding| binding.tenant_id() == cx.tenant_a)
+            && filtered.iter().all(|binding| {
+                unfiltered
+                    .iter()
+                    .any(|row| row.binding_id() == binding.binding_id())
+            }),
+        "unfiltered listings must include the user's bindings and stay tenant scoped",
+    )?;
     let one = ports
         .query
         .get_binding(cx.tenant_a, rebound.binding.binding_id())
